@@ -354,11 +354,32 @@ bool vk_hybrid_wants_lite_model(void) {
     return streq_nocase(env, "lite") || streq_nocase(env, "int8_lite");
 }
 
-int vk_hybrid_resolve_weights_path_preset(
+static bool bda_disabled_by_env(void) {
+    const char *disable_bda = getenv("AURORA_FSR4_ANE_DISABLE_BDA");
+    return (disable_bda && disable_bda[0] == '1');
+}
+
+static bool device_can_run_lite_bda(const DeviceData *dev, bool is_scratch) {
+    if (!dev || !dev->gpu_cmat_f16_8x8 || !dev->bda_supported ||
+        !dev->shader_int64_supported || bda_disabled_by_env()) {
+        return false;
+    }
+    if (is_scratch && !dev->cmat_postpass_enabled) {
+        return false;
+    }
+    return true;
+}
+
+bool vk_hybrid_prepass_uses_meta_stem_weights(const DeviceData *dev) {
+    return vk_hybrid_wants_lite_model() && device_can_run_lite_bda(dev, true);
+}
+
+static int resolve_weights_path_internal(
     const char *override_dir,
     uint64_t model_hash,
     bool has_preset,
     uint32_t preset,
+    bool allow_lite,
     bool *out_used_fallback,
     char *out_path,
     size_t out_path_size)
@@ -388,7 +409,7 @@ int vk_hybrid_resolve_weights_path_preset(
     }
 
     /* Opt-in FSR 4.1.2 INT8 Lite model (separate fsr4_lite_* cache keys; clean fallback to full 4.1.0) */
-    if (vk_hybrid_wants_lite_model()) {
+    if (allow_lite) {
         char lite_cands[4][512];
         int lcnt = 0;
         if (has_preset && preset <= FSR4_ANE_PRESET_MAX) {
@@ -486,6 +507,20 @@ int vk_hybrid_resolve_weights_path_preset(
         return 0;
     }
     return -ENOENT;
+}
+
+int vk_hybrid_resolve_weights_path_preset(
+    const char *override_dir,
+    uint64_t model_hash,
+    bool has_preset,
+    uint32_t preset,
+    bool *out_used_fallback,
+    char *out_path,
+    size_t out_path_size)
+{
+    return resolve_weights_path_internal(
+        override_dir, model_hash, has_preset, preset,
+        vk_hybrid_wants_lite_model(), out_used_fallback, out_path, out_path_size);
 }
 
 int vk_hybrid_resolve_weights_path(
@@ -1865,20 +1900,22 @@ static bool ensure_weights_loaded(
     DeviceData *dev,
     uint64_t model_hash,
     bool has_preset,
-    uint32_t preset)
+    uint32_t preset,
+    bool allow_lite)
 {
     VkHybridExecState *hs = &dev->hybrid;
     if (!dev->gpu_fp16_supported) {
         return false;
     }
 
-    bool want_lite = vk_hybrid_wants_lite_model();
+    bool want_prepass_stem_w = vk_hybrid_prepass_uses_meta_stem_weights(dev);
 
     /* Fast path: check cached weights BEFORE any stat()/access() syscalls */
     pthread_mutex_lock(&hs->lock);
     if (hs->pipelines_ready &&
         hs->weights_loaded &&
-        hs->loaded_want_lite == want_lite &&
+        hs->loaded_want_lite == allow_lite &&
+        (!want_prepass_stem_w || !dev->bda_supported || hs->b_prepass_stem_w.valid) &&
         hs->loaded_model_hash == model_hash &&
         hs->loaded_has_preset == has_preset &&
         (!has_preset || hs->loaded_preset == preset)) {
@@ -1889,8 +1926,8 @@ static bool ensure_weights_loaded(
 
     char resolved_path[512];
     bool used_fallback = false;
-    if (vk_hybrid_resolve_weights_path_preset(
-            NULL, model_hash, has_preset, preset, &used_fallback,
+    if (resolve_weights_path_internal(
+            NULL, model_hash, has_preset, preset, allow_lite, &used_fallback,
             resolved_path, sizeof(resolved_path)) != 0) {
         if (has_preset && preset <= FSR4_ANE_PRESET_MAX) {
             pthread_mutex_lock(&hs->lock);
@@ -1925,9 +1962,10 @@ static bool ensure_weights_loaded(
         return false;
     }
     if (hs->weights_loaded &&
-        strcmp(hs->loaded_weights_path, resolved_path) == 0) {
+        strcmp(hs->loaded_weights_path, resolved_path) == 0 &&
+        (!want_prepass_stem_w || !dev->bda_supported || hs->b_prepass_stem_w.valid)) {
         /* Same .fsr4w file on disk (e.g. preset 0..4 sharing default weights): update cache tag without re-uploading */
-        hs->loaded_want_lite = want_lite;
+        hs->loaded_want_lite = allow_lite;
         hs->loaded_model_hash = model_hash;
         hs->loaded_has_preset = has_preset;
         hs->loaded_preset = preset;
@@ -1935,6 +1973,7 @@ static bool ensure_weights_loaded(
         return true;
     }
     bool use_cmat = hs->use_cmat;
+    bool use_cmat_bda = hs->use_cmat_bda;
     bool use_bda = dev->bda_supported;
     bool had_old = hs->weights_loaded;
     pthread_mutex_unlock(&hs->lock);
@@ -1943,6 +1982,14 @@ static bool ensure_weights_loaded(
     fsr4_hybrid_weights_t fw;
     if (!fsr4_hybrid_load_weights_dir(resolved_path, &fw)) {
         layer_log_warn("Failed to load .fsr4w weights from %s", resolved_path);
+        return false;
+    }
+
+    if (fw.is_lite && (!allow_lite || !use_cmat_bda)) {
+        layer_log_warn("Refusing 16-layer FSR 4 INT8-Lite weights (%s) on %s path",
+                       resolved_path,
+                       !use_cmat_bda ? "non-cmat-BDA" : "full-model/ANE");
+        fsr4_hybrid_weights_free(&fw);
         return false;
     }
 
@@ -2008,7 +2055,7 @@ static bool ensure_weights_loaded(
      */
     bool need_stem_wbuf = false;
     pthread_mutex_lock(&hs->lock);
-    need_stem_wbuf = use_bda && want_lite && !hs->b_prepass_stem_w.valid;
+    need_stem_wbuf = use_bda && want_prepass_stem_w && !hs->b_prepass_stem_w.valid;
     pthread_mutex_unlock(&hs->lock);
 
     VkHybridBuffer new_stem_wbuf;
@@ -2042,7 +2089,7 @@ static bool ensure_weights_loaded(
     memcpy(hs->slices, gw.slices, sizeof(hs->slices));
     hs->weights_loaded = true;
     hs->loaded_is_lite = gw.is_lite;
-    hs->loaded_want_lite = want_lite;
+    hs->loaded_want_lite = allow_lite;
     hs->loaded_model_hash = model_hash;
     hs->loaded_has_preset = has_preset;
     hs->loaded_preset = preset;
@@ -2552,11 +2599,11 @@ bool vk_hybrid_try_prepare_prepass_cmd(
         pthread_mutex_unlock(&hs->lock);
         return false;
     }
-    bool want_lite = vk_hybrid_wants_lite_model();
+    bool use_meta_stem_w = vk_hybrid_prepass_uses_meta_stem_weights(dev);
     bool have_stem_w = hs->b_prepass_stem_w.valid &&
                        hs->prepass_stem_w_bda != 0ULL &&
                        hs->prepass_stem_initbuf_valid;
-    if (want_lite && !have_stem_w) {
+    if (use_meta_stem_w && !have_stem_w) {
         pthread_mutex_unlock(&hs->lock);
         return false;
     }
@@ -2564,7 +2611,7 @@ bool vk_hybrid_try_prepare_prepass_cmd(
         pthread_mutex_unlock(&hs->lock);
         return false;
     }
-    if (want_lite) {
+    if (use_meta_stem_w) {
         /*
          * Lite mode reads stem weights from persistent b_prepass_stem_w: emit
          * a WaR (COMPUTE -> TRANSFER) barrier + inline 1,088B update on the app
@@ -2583,7 +2630,7 @@ bool vk_hybrid_try_prepare_prepass_cmd(
      * this runs at vkCmdDispatch recording time into an app CB that the app may
      * discard, reset, or submit out of order, so caching at record time would
      * poison b_prepass_meta and cause null-BDA GPU faults on subsequent frames.
-     * In default full 4.1.0 mode (!want_lite), zero WaR barrier and zero stem_w
+     * In default full 4.1.0 mode (!use_meta_stem_w), zero WaR barrier and zero stem_w
      * transfer are emitted — identical GPU command stream to m4-fsr4.8.
      */
     Fsr4PrepassMeta meta;
@@ -2592,7 +2639,7 @@ bool vk_hybrid_try_prepare_prepass_cmd(
     meta.s1_w       = cand_w;
     meta.s1_h       = cand_h;
     meta.magic      = FSR4_PREPASS_META_MAGIC;
-    meta.stem_w_bda = want_lite ? hs->prepass_stem_w_bda : 0ULL;
+    meta.stem_w_bda = use_meta_stem_w ? hs->prepass_stem_w_bda : 0ULL;
     dev->vt.CmdUpdateBuffer(cmd, hs->b_prepass_meta.buffer, 0U, sizeof(meta), &meta);
     {
         VkMemoryBarrier mb;
@@ -2626,7 +2673,8 @@ bool vk_hybrid_ensure_postpass_head_ready(
     uint64_t hash64 = ((uint64_t)hdr->model_hash_hi << 32) | (uint64_t)hdr->model_hash_lo;
     uint32_t preset = 0U;
     bool has_preset = fsr4_ane_header_extract_preset(hdr, &preset);
-    if (!ensure_weights_loaded(dev, hash64, has_preset, preset)) {
+    if (!ensure_weights_loaded(dev, hash64, has_preset, preset,
+                               vk_hybrid_prepass_uses_meta_stem_weights(dev))) {
         return false;
     }
     if (vk_hybrid_ensure_postpass_meta(dev) == 0ULL) {
@@ -2867,7 +2915,7 @@ static bool try_setup_hybrid_tile(
 
         uint32_t preset = 0U;
         bool has_preset = fsr4_ane_header_extract_preset(hdr, &preset);
-        if (!ensure_weights_loaded(dev, hash64, has_preset, preset)) {
+        if (!ensure_weights_loaded(dev, hash64, has_preset, preset, false)) {
             return false;
         }
 
@@ -2974,7 +3022,7 @@ static bool try_setup_scratch_hybrid_tile(
                                           ws_probe, sizeof(ws_probe)) == 0) {
                     uint64_t hgen = 0ULL;
                     uint64_t agen = 0ULL;
-                    if (ensure_weights_loaded(dev, hash64, has_preset, preset) &&
+                    if (ensure_weights_loaded(dev, hash64, has_preset, preset, false) &&
                         ensure_scratch_buffers(dev, hdr->width, plan.gpu.padded_h, &hgen) &&
                         vk_ane_ensure_program_banks(dev, &ws_hdr, &ws_geom, ANE_MAX_BANKS, &agen)) {
                         bool ws_ready = false;
@@ -3059,7 +3107,7 @@ static bool try_setup_scratch_hybrid_tile(
             continue;
         }
 
-        if (!ensure_weights_loaded(dev, hash64, has_preset, preset)) {
+        if (!ensure_weights_loaded(dev, hash64, has_preset, preset, false)) {
             return false;
         }
 
@@ -3179,7 +3227,7 @@ static bool try_setup_hybrid_scale1(
 
     uint32_t preset = 0U;
     bool has_preset = fsr4_ane_header_extract_preset(hdr, &preset);
-    if (!ensure_weights_loaded(dev, hash64, has_preset, preset)) {
+    if (!ensure_weights_loaded(dev, hash64, has_preset, preset, false)) {
         return false;
     }
 
@@ -3248,7 +3296,8 @@ static bool try_setup_gpu_fp16(
     uint64_t hash64 = ((uint64_t)hdr->model_hash_hi << 32) | (uint64_t)hdr->model_hash_lo;
     uint32_t preset = 0U;
     bool has_preset = fsr4_ane_header_extract_preset(hdr, &preset);
-    if (!ensure_weights_loaded(dev, hash64, has_preset, preset)) {
+    bool allow_lite = vk_hybrid_wants_lite_model() && device_can_run_lite_bda(dev, is_scratch);
+    if (!ensure_weights_loaded(dev, hash64, has_preset, preset, allow_lite)) {
         return false;
     }
     uint64_t hgen = 0ULL;
@@ -3359,17 +3408,18 @@ static bool vk_hybrid_prepare_route_uncached(
                        hdr->in_channels == 16U &&
                        hdr->out_channels == 16U;
 
-        /* Opt-in AURORA_FSR4_ANE_MODEL=lite: route to 4-dispatch Wave-4 BDA GPU_FP16
-         * (never mix Lite GPU strips with full-4.1.0 ANE HWX). If Lite weights are
-         * unavailable in DLL/cache, ensure_weights_loaded falls back cleanly to full 4.1.0. */
-        if (vk_hybrid_wants_lite_model() && can_gpu && dev->bda_supported && dev->shader_int64_supported &&
-            dev->gpu_cmat_f16_8x8 && try_setup_gpu_fp16(dev, hdr, out_plan)) {
+        /* Opt-in FSR4_ANE_MODEL=lite: route to 4-dispatch Wave-4 BDA GPU_FP16
+         * (never mix Lite GPU strips with full-4.1.0 ANE HWX or unpatched full
+         * 4.1.0 postpass). If Lite weights are unavailable in DLL/cache,
+         * ensure_weights_loaded falls back cleanly to full 4.1.0. */
+        if (vk_hybrid_prepass_uses_meta_stem_weights(dev) && can_gpu &&
+            try_setup_gpu_fp16(dev, hdr, out_plan)) {
             bool lite_active = false;
             pthread_mutex_lock(&dev->hybrid.lock);
             lite_active = dev->hybrid.loaded_is_lite && dev->hybrid.use_cmat_bda;
             pthread_mutex_unlock(&dev->hybrid.lock);
             if (lite_active) {
-                out_plan->reason = "AURORA_FSR4_ANE_MODEL=lite: scratch post-stem GPU_FP16 (4-dispatch BDA)";
+                out_plan->reason = "FSR4_ANE_MODEL=lite: scratch post-stem GPU_FP16 (4-dispatch BDA)";
                 return true;
             }
         }
@@ -3518,16 +3568,16 @@ static bool vk_hybrid_prepare_route_uncached(
                    hdr->in_channels == 7U &&
                    hdr->out_channels == 8U;
 
-    /* Opt-in AURORA_FSR4_ANE_MODEL=lite (7-ch pre-stem image input): runs Lite stem +
+    /* Opt-in FSR4_ANE_MODEL=lite (7-ch pre-stem image input): runs Lite stem +
      * 4-dispatch Wave-4 BDA FP16 coopmat U-Net; falls back cleanly to full 4.1.0 if absent. */
-    if (vk_hybrid_wants_lite_model() && can_gpu && dev->bda_supported && dev->shader_int64_supported &&
-        dev->gpu_cmat_f16_8x8 && try_setup_gpu_fp16(dev, hdr, out_plan)) {
+    if (vk_hybrid_wants_lite_model() && device_can_run_lite_bda(dev, false) && can_gpu &&
+        try_setup_gpu_fp16(dev, hdr, out_plan)) {
         bool lite_active = false;
         pthread_mutex_lock(&dev->hybrid.lock);
         lite_active = dev->hybrid.loaded_is_lite && dev->hybrid.use_cmat_bda;
         pthread_mutex_unlock(&dev->hybrid.lock);
         if (lite_active) {
-            out_plan->reason = "AURORA_FSR4_ANE_MODEL=lite: image GPU_FP16 (stem + 4-dispatch BDA)";
+            out_plan->reason = "FSR4_ANE_MODEL=lite: image GPU_FP16 (stem + 4-dispatch BDA)";
             return true;
         }
     }
@@ -3675,7 +3725,8 @@ bool vk_hybrid_prepare_route(
     uint32_t ane_lgh = 0U;
     uint32_t ane_banks = 0U;
     int wsplit_env = parse_wsplit_env();
-    bool want_lite = vk_hybrid_wants_lite_model();
+    bool is_scratch_hdr = (hdr->flags & FSR4_ANE_FLAG_SCRATCH_POST_STEM) != 0U;
+    bool want_lite = vk_hybrid_wants_lite_model() && device_can_run_lite_bda(dev, is_scratch_hdr);
     pthread_mutex_lock(&dev->ane_lock);
     ane_gen = dev->ane.program_generation;
     ane_loaded = dev->ane.program_loaded;
@@ -4938,6 +4989,12 @@ static bool rec_gpu_unet_lite_bda(
     if (!hs->use_cmat_bda) {
         return false;
     }
+    if (is_scratch && !postpass_bda) {
+        /* Scratch post-stem Lite has only dec1.b0 + head and requires postpass
+         * BDA bypass; never feed Lite dec1.b0 into an unpatched full-4.1.0
+         * postpass shader (dec1.b1 + head). */
+        return false;
+    }
 
     uint64_t s1_in_bda = 0ULL;
     if (is_scratch && prepass_bda && strip_in_y == 0U && hs->b_prepass_s1.valid) {
@@ -4988,7 +5045,6 @@ static bool rec_gpu_unet_lite_bda(
     rec_s2_blk(dev, cmd, hs, VK_NULL_HANDLE, hs->b_s2_a.bda, FSR4_GPU_SLICE_E2_B0, hs->b_s2_b.bda, w2, h2);
 
     /* Dispatch 3: enc2.b1 + up21 + Add(skip1) */
-    uint64_t up_dst_bda = (is_scratch && !postpass_bda) ? hs->b_s1_a.bda : hs->b_s1_b.bda;
     {
         fsr4_dispatch_dims_t d = fsr4_dispatch_cmat_16x16(w2, h2);
         fsr4_pc_block_up_bda_t pc = {
@@ -4996,7 +5052,7 @@ static bool rec_gpu_unet_lite_bda(
             hs->b_s1_skip_unet.bda,
             hs->b_weights.bda + hs->slices[FSR4_GPU_SLICE_E2_B1].off,
             hs->b_weights.bda + hs->slices[FSR4_GPU_SLICE_UP21].off,
-            up_dst_bda,
+            hs->b_s1_b.bda,
             w2, h2, w1, h1, FSR4_ACT_RELU, 1U, FSR4_UP_SKIP_ADD, FSR4_ACT_NONE
         };
         dev->vt.CmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, hs->p_s2_up.pipe);
@@ -5010,29 +5066,20 @@ static bool rec_gpu_unet_lite_bda(
         uint32_t s1_w = (hdr->width + 1U) / 2U;
         uint32_t s1_h = (hdr->height + 1U) / 2U;
         uint32_t write_y_end = s1_h;
-        bool zero_bottom = true;
         if (out_y_limit > 0U && out_y_limit < hdr->height) {
             uint32_t lim_s1 = (out_y_limit + 1U) / 2U;
             if (lim_s1 < write_y_end) {
                 write_y_end = lim_s1;
-                zero_bottom = false;
             }
         }
-        if (postpass_bda) {
-            if (!rec_s1_head_bda(dev, cmd, hs, sl->ds_s1_head_bda_gpu, &sl->ds_s1_head_bda_gpu_cache, 0U,
-                                 hs->b_s1_b.buffer, hs->b_s1_b.bda, VK_NULL_HANDLE,
-                                 w1, h1, 0U, 0U, 0U, 0U,
-                                 s1_w, write_y_end, s1_w, s1_h, postpass_head_s1_stride(s1_w), 0U, 0U)) {
-                return false;
-            }
-            if (write_status) {
-                emit_postpass_head_meta_update(dev, cmd, hs, slot_idx, s1_w, s1_h);
-            }
-        } else {
-            if (!rec_s1_scratch_out(dev, cmd, hs, sl->ds_s1_scratch_out, &sl->ds_s1_scratch_out_cache,
-                                    hdr, res, w1, h1, write_y_end, zero_bottom)) {
-                return false;
-            }
+        if (!rec_s1_head_bda(dev, cmd, hs, sl->ds_s1_head_bda_gpu, &sl->ds_s1_head_bda_gpu_cache, 0U,
+                             hs->b_s1_b.buffer, hs->b_s1_b.bda, VK_NULL_HANDLE,
+                             w1, h1, 0U, 0U, 0U, 0U,
+                             s1_w, write_y_end, s1_w, s1_h, postpass_head_s1_stride(s1_w), 0U, 0U)) {
+            return false;
+        }
+        if (write_status) {
+            emit_postpass_head_meta_update(dev, cmd, hs, slot_idx, s1_w, s1_h);
         }
     } else {
         update_head_ds(dev, hs, sl, res);

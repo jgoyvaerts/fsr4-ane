@@ -348,6 +348,10 @@ fsr4_hybrid_mode_t vk_hybrid_parse_mode_env(bool *out_has_override);
  * Borealis pipelineCacheUUID (which hashes AURORA_*) stays warm. */
 bool vk_hybrid_wants_lite_model(void);
 
+/* Returns true when Lite opt-in is active AND this device can run the
+ * scratch post-stem prepass/postpass BDA path (matching prepass SPIR-V patching). */
+bool vk_hybrid_prepass_uses_meta_stem_weights(const struct DeviceData *dev);
+
 /* Resolve .fsr4w (or extracted graph/ dir) path from env or cache dir */
 int vk_hybrid_resolve_weights_path(
     const char *override_dir,

@@ -8733,6 +8733,59 @@ static void test_int8_lite_runtime_wiring_and_fallback(void) {
         dd, 1U, 0U, 0U, img_hdr.height, 0U, true, false, false, false, &img_hdr, &img_res, &out_cmd));
     CHECK(g_rm.dispatch_calls == 5U);
 
+    /* 3b2. Scratch post-stem Lite MUST fail closed if postpass_bda is false (never mix Lite dec1.b0 with full 4.1.0 postpass) */
+    CHECK(!vk_hybrid_record_gpu_unet_cmd(
+        dd, 0U, 0U, 0U, hdr.height, 0U, true, false, true, false, &hdr, &res, &out_cmd));
+
+    /* 3b3. With cmat_postpass_enabled == false, scratch post-stem falls back cleanly to full 4.1.0
+     *      while 7-ch pre-stem image mode still runs Lite cleanly. */
+    dd->cmat_postpass_enabled = false;
+    CHECK(!vk_hybrid_prepass_uses_meta_stem_weights(dd));
+    CHECK(vk_hybrid_prepare_route(dd, &hdr, &geom, &res, &plan));
+    CHECK(plan.route == VK_HYBRID_ROUTE_GPU_FP16);
+    CHECK(!dd->hybrid.loaded_is_lite);
+    CHECK(vk_hybrid_prepare_route(dd, &img_hdr, &img_geom, &img_res, &plan));
+    CHECK(plan.route == VK_HYBRID_ROUTE_GPU_FP16);
+    CHECK(dd->hybrid.loaded_is_lite);
+    dd->cmat_postpass_enabled = true;
+
+    /* 3b4. With AURORA_FSR4_ANE_DISABLE_BDA=1 on a fresh device, FSR4_ANE_MODEL=lite falls back
+     *      cleanly to full 4.1.0 instead of loading Lite weights onto a non-BDA pipeline. */
+    setenv("FSR4_ANE_MODEL", "lite", 1);
+    setenv("AURORA_FSR4_ANE_DISABLE_BDA", "1", 1);
+    {
+        VkInstance inst_nb = VK_NULL_HANDLE;
+        VkDevice dev_nb = VK_NULL_HANDLE;
+        VkQueue queue_nb = VK_NULL_HANDLE;
+        VkCommandPool pool_nb = VK_NULL_HANDLE;
+        DeviceData *dd_nb = setup_rich_mock_device(true, 2U, &inst_nb, &dev_nb, &queue_nb, &pool_nb);
+        CHECK(dd_nb != NULL);
+        dd_nb->gpu_fp16_supported = true;
+        dd_nb->gpu_cmat_f16_8x8 = true;
+        dd_nb->bda_supported = true;
+        dd_nb->shader_int64_supported = true;
+        dd_nb->cmat_prepass_enabled = true;
+        dd_nb->cmat_postpass_enabled = true;
+        dd_nb->gpu_cores = 20U;
+        CHECK(!vk_hybrid_prepass_uses_meta_stem_weights(dd_nb));
+        CHECK(vk_hybrid_prepare_route(dd_nb, &hdr, &geom, &res, &plan));
+        CHECK(plan.route == VK_HYBRID_ROUTE_GPU_FP16);
+        CHECK(!dd_nb->hybrid.use_cmat_bda);
+        CHECK(!dd_nb->hybrid.loaded_is_lite);
+        VkCommandBuffer nb_cmd = VK_NULL_HANDLE;
+        CHECK(vk_hybrid_record_gpu_unet_cmd(
+            dd_nb, 0U, 0U, 0U, hdr.height, 0U, true, false, false, false, &hdr, &res, &nb_cmd));
+        CHECK(nb_cmd != VK_NULL_HANDLE);
+        PFN_vkDestroyCommandPool dcp_nb = (PFN_vkDestroyCommandPool)vkGetDeviceProcAddr(dev_nb, "vkDestroyCommandPool");
+        PFN_vkDestroyDevice dd_fn_nb = (PFN_vkDestroyDevice)vkGetDeviceProcAddr(dev_nb, "vkDestroyDevice");
+        PFN_vkDestroyInstance di_nb = (PFN_vkDestroyInstance)vkGetInstanceProcAddr(inst_nb, "vkDestroyInstance");
+        dcp_nb(dev_nb, pool_nb, NULL);
+        dd_fn_nb(dev_nb, NULL);
+        di_nb(inst_nb, NULL);
+    }
+    unsetenv("AURORA_FSR4_ANE_DISABLE_BDA");
+    unsetenv("FSR4_ANE_MODEL");
+
     /* 3c. Unset AURORA_FSR4_ANE_MODEL -> switches back to full 4.1.0 (11 Wave-4 dispatches w/ prepass+postpass BDA)! */
     unsetenv("AURORA_FSR4_ANE_MODEL");
     CHECK(vk_hybrid_prepare_route(dd, &hdr, &geom, &res, &plan));
@@ -8973,6 +9026,62 @@ static void test_lite_stem_buffer_persistence_and_null_dispatch_guards(void) {
         }
     }
     CHECK(saw_stem_destroyed);
+
+    /* 4. Full-only cache fallback after full 4.1.0 loaded first: enabling FSR4_ANE_MODEL=lite
+     *    on the same resolved .fsr4w path must still allocate b_prepass_stem_w so prepass stays active. */
+    {
+        char fdir[256];
+        snprintf(fdir, sizeof(fdir), "%s/fsr4_lite_samepath_XXXXXX", tmp_base);
+        CHECK(mkdtemp(fdir) != NULL);
+        char fonly[384];
+        snprintf(fonly, sizeof(fonly), "%s/fsr4_default_p1.fsr4w", fdir);
+        fsr4_hybrid_weights_t wf;
+        CHECK(fsr4_hybrid_weights_init_synthetic(256u, &wf));
+        CHECK(fsr4_hybrid_save_weights_cache(&wf, fonly));
+        fsr4_hybrid_weights_free(&wf);
+
+        setenv("AURORA_FSR4_ANE_CACHE_DIR", fdir, 1);
+        unsetenv("FSR4_ANE_MODEL");
+        unsetenv("AURORA_FSR4_ANE_MODEL");
+        fsr4_dll_extract_reset_cache();
+
+        VkInstance inst2 = VK_NULL_HANDLE;
+        VkDevice dev2 = VK_NULL_HANDLE;
+        VkQueue queue2 = VK_NULL_HANDLE;
+        VkCommandPool pool2 = VK_NULL_HANDLE;
+        DeviceData *dd2 = setup_rich_mock_device(true, 2U, &inst2, &dev2, &queue2, &pool2);
+        CHECK(dd2 != NULL);
+        dd2->gpu_fp16_supported = true;
+        dd2->gpu_cmat_f16_8x8 = true;
+        dd2->bda_supported = true;
+        dd2->shader_int64_supported = true;
+        dd2->cmat_prepass_enabled = true;
+        dd2->cmat_postpass_enabled = true;
+        dd2->gpu_cores = 20U;
+
+        hdr.reserved1 = fsr4_ane_pack_scratch_reserved1_preset(4U, 4U, 1U, true, 1U);
+        fsr4_ane_header_finalize(&hdr);
+        CHECK(vk_hybrid_prepare_route(dd2, &hdr, &geom, &res, &plan));
+        CHECK(!dd2->hybrid.b_prepass_stem_w.valid);
+        CHECK(vk_hybrid_arm_prepass_s1(dd2, 960U, 540U));
+
+        setenv("FSR4_ANE_MODEL", "lite", 1);
+        CHECK(vk_hybrid_prepare_route(dd2, &hdr, &geom, &res, &plan));
+        CHECK(!dd2->hybrid.loaded_is_lite);
+        CHECK(dd2->hybrid.b_prepass_stem_w.valid);
+        CHECK(dd2->hybrid.prepass_stem_w_bda != 0ULL);
+        CHECK(vk_hybrid_try_prepare_prepass_cmd(dd2, app_cmd, 30U, 540U, &ps1_w, &ps1_h));
+
+        PFN_vkDestroyCommandPool dcp2 = (PFN_vkDestroyCommandPool)vkGetDeviceProcAddr(dev2, "vkDestroyCommandPool");
+        PFN_vkDestroyDevice dd_fn2 = (PFN_vkDestroyDevice)vkGetDeviceProcAddr(dev2, "vkDestroyDevice");
+        PFN_vkDestroyInstance di2 = (PFN_vkDestroyInstance)vkGetInstanceProcAddr(inst2, "vkDestroyInstance");
+        dcp2(dev2, pool2, NULL);
+        dd_fn2(dev2, NULL);
+        di2(inst2, NULL);
+        unsetenv("FSR4_ANE_MODEL");
+        unlink(fonly);
+        rmdir(fdir);
+    }
 
     unsetenv("FSR4_ANE_MODEL");
     unsetenv("FSR4_ANE_MODE");
