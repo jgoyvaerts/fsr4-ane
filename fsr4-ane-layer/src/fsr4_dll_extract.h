@@ -54,6 +54,20 @@ int fsr4_dll_auto_extract_to_cache(
     char *out_path,
     size_t out_path_size);
 
+/*
+ * Auto-discover a loaded AMD FSR 4.1.2+ DLL containing `Fsr4LiteInt8UpscalerModel`
+ * and atomically populate the separate Lite `.fsr4w` cache file (`fsr4_lite_*.fsr4w`)
+ * under `cache_dir`. Uses an independent negative-extraction mask so Lite misses
+ * never suppress full 4.1.0 extraction.
+ */
+int fsr4_dll_auto_extract_lite_to_cache(
+    const char *cache_dir,
+    uint64_t model_hash,
+    bool has_preset,
+    uint32_t preset,
+    char *out_path,
+    size_t out_path_size);
+
 /* Reset the internal negative-extraction cache (primarily for unit tests). */
 void fsr4_dll_extract_reset_cache(void);
 

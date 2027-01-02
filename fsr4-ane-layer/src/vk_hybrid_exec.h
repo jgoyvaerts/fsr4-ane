@@ -155,6 +155,7 @@ typedef struct VkHybridRouteCache {
     uint32_t          ane_loaded_grid_h;
     uint32_t          ane_bank_count;
     int               wsplit_env;
+    bool              want_lite;
     uint64_t          hybrid_state_gen;
     VkHybridRoutePlan plan;
 } VkHybridRouteCache;
@@ -244,12 +245,18 @@ typedef struct VkHybridExecState {
 
     /* Cached GPU-packed weights per device & dll/model hash (+ optional preset) */
     bool                    weights_loaded;
+    bool                    loaded_is_lite;
+    bool                    loaded_want_lite;
     uint64_t                loaded_model_hash;
     bool                    loaded_has_preset;
     uint32_t                loaded_preset;
     uint32_t                preset_warn_mask;
     char                    loaded_weights_path[512];
     VkHybridBuffer          b_weights;
+    VkHybridBuffer          b_prepass_stem_w;
+    uint64_t                prepass_stem_w_bda;
+    uint8_t                 prepass_stem_initbuf[1088];
+    bool                    prepass_stem_initbuf_valid;
     fsr4_hybrid_gpu_slice_t slices[FSR4_HYBRID_GPU_SLICE_COUNT];
 
     /* Memoized route plan for zero-syscall steady-state frames */
@@ -335,6 +342,9 @@ uint32_t vk_hybrid_estimate_gpu_cores(const char *device_name);
 
 /* Parse AURORA_FSR4_ANE_MODE=auto|pure|scale1|tile|gpu override */
 fsr4_hybrid_mode_t vk_hybrid_parse_mode_env(bool *out_has_override);
+
+/* Returns true strictly when AURORA_FSR4_ANE_MODEL=lite (or int8_lite); default false (full 4.1.0). */
+bool vk_hybrid_wants_lite_model(void);
 
 /* Resolve .fsr4w (or extracted graph/ dir) path from env or cache dir */
 int vk_hybrid_resolve_weights_path(

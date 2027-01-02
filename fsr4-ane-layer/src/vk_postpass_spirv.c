@@ -3766,10 +3766,11 @@ static uint32_t prepass_get_u32_const(
     return id;
 }
 
-bool fsr4_prepass_spirv_patch(
+bool fsr4_prepass_spirv_patch_ex(
     const uint32_t *in_words,
     size_t in_word_count,
     uint64_t meta_bda,
+    bool use_meta_stem_weights,
     uint32_t **out_words,
     size_t *out_word_count,
     Fsr4PostpassPatchStats *out_stats)
@@ -3846,7 +3847,7 @@ bool fsr4_prepass_spirv_patch(
     bool has_psba_cap = false;
     bool has_psb_ext = false;
 
-    uint32_t t_u32 = 0U, t_u64 = 0U, t_f16 = 0U, t_f32 = 0U, t_v3u32 = 0U, t_v4u32 = 0U;
+    uint32_t t_u8 = 0U, t_u32 = 0U, t_u64 = 0U, t_f16 = 0U, t_f32 = 0U, t_v3u32 = 0U, t_v4u32 = 0U;
     PrepassU32ConstTab ctab;
     memset(&ctab, 0, sizeof(ctab));
 
@@ -3873,6 +3874,7 @@ bool fsr4_prepass_spirv_patch(
                        in->words[2] == SPV_DEC_BUILTIN && in->words[3] == SPV_BUILTIN_WORKGROUP_ID) {
                 wg_id_var = in->words[1];
             } else if (in->op == SPV_OP_TYPE_INT && in->len >= 4U) {
+                if (in->words[2] == 8U  && in->words[3] == 0U && t_u8  == 0U) t_u8  = in->words[1];
                 if (in->words[2] == 32U && in->words[3] == 0U && t_u32 == 0U) t_u32 = in->words[1];
                 if (in->words[2] == 64U && in->words[3] == 0U && t_u64 == 0U) t_u64 = in->words[1];
             } else if (in->op == SPV_OP_TYPE_FLOAT && in->len >= 3U) {
@@ -4323,14 +4325,19 @@ bool fsr4_prepass_spirv_patch(
         }
     }
 
-    /* PrepassMeta struct { u64 s1_bda; u32 s1_w; } */
+    /* PrepassMeta struct { u64 s1_bda; u32 s1_w; [u64 stem_w_bda @ 24] } */
     uint32_t t_meta_struct = next_id++;
     uint32_t t_ptr_meta    = next_id++;
     uint32_t t_ptr_u64     = next_id++;
     uint32_t t_ptr_u32     = next_id++;
     {
-        uint32_t s_ops[3] = { t_meta_struct, t_u64, t_u32 };
-        if (!emit_w(&new_types, SPV_OP_TYPE_STRUCT, s_ops, 3U)) goto cleanup;
+        if (use_meta_stem_weights) {
+            uint32_t s_ops[4] = { t_meta_struct, t_u64, t_u32, t_u64 };
+            if (!emit_w(&new_types, SPV_OP_TYPE_STRUCT, s_ops, 4U)) goto cleanup;
+        } else {
+            uint32_t s_ops[3] = { t_meta_struct, t_u64, t_u32 };
+            if (!emit_w(&new_types, SPV_OP_TYPE_STRUCT, s_ops, 3U)) goto cleanup;
+        }
         uint32_t p_ops[3] = { t_ptr_meta, SPV_STORAGE_PHYSICAL_STORAGE_BUF, t_meta_struct };
         if (!emit_w(&new_types, SPV_OP_TYPE_POINTER, p_ops, 3U)) goto cleanup;
         p_ops[0] = t_ptr_u64; p_ops[2] = t_u64;
@@ -4343,6 +4350,36 @@ bool fsr4_prepass_spirv_patch(
         uint32_t mo[4] = { t_meta_struct, 0U, SPV_DEC_OFFSET, 0U };
         if (!emit_w(&new_decs, SPV_OP_MEMBER_DECORATE, mo, 4U)) goto cleanup;
         mo[1] = 1U; mo[3] = 8U;
+        if (!emit_w(&new_decs, SPV_OP_MEMBER_DECORATE, mo, 4U)) goto cleanup;
+        if (use_meta_stem_weights) {
+            mo[1] = 2U; mo[3] = 24U;
+            if (!emit_w(&new_decs, SPV_OP_MEMBER_DECORATE, mo, 4U)) goto cleanup;
+        }
+    }
+
+    /* Optional StemWBuf struct { runtimearray<u8> data; } (ArrayStride 1) for BDA stem weights */
+    uint32_t t_ptr_stem_w  = 0U;
+    uint32_t t_ptr_psb_u8  = 0U;
+    if (use_meta_stem_weights) {
+        if (t_u8 == 0U) goto cleanup;
+        uint32_t t_rtarr_u8  = next_id++;
+        uint32_t t_stem_w    = next_id++;
+        t_ptr_stem_w         = next_id++;
+        t_ptr_psb_u8         = next_id++;
+        uint32_t ra_ops[2] = { t_rtarr_u8, t_u8 };
+        if (!emit_w(&new_types, SPV_OP_TYPE_RUNTIME_ARRAY, ra_ops, 2U)) goto cleanup;
+        uint32_t s_ops[2] = { t_stem_w, t_rtarr_u8 };
+        if (!emit_w(&new_types, SPV_OP_TYPE_STRUCT, s_ops, 2U)) goto cleanup;
+        uint32_t p_ops[3] = { t_ptr_stem_w, SPV_STORAGE_PHYSICAL_STORAGE_BUF, t_stem_w };
+        if (!emit_w(&new_types, SPV_OP_TYPE_POINTER, p_ops, 3U)) goto cleanup;
+        p_ops[0] = t_ptr_psb_u8; p_ops[2] = t_u8;
+        if (!emit_w(&new_types, SPV_OP_TYPE_POINTER, p_ops, 3U)) goto cleanup;
+
+        uint32_t dec_str[3] = { t_rtarr_u8, SPV_DEC_ARRAY_STRIDE, 1U };
+        if (!emit_w(&new_decs, SPV_OP_DECORATE, dec_str, 3U)) goto cleanup;
+        uint32_t dec_blk[2] = { t_stem_w, SPV_DEC_BLOCK };
+        if (!emit_w(&new_decs, SPV_OP_DECORATE, dec_blk, 2U)) goto cleanup;
+        uint32_t mo[4] = { t_stem_w, 0U, SPV_DEC_OFFSET, 0U };
         if (!emit_w(&new_decs, SPV_OP_MEMBER_DECORATE, mo, 4U)) goto cleanup;
     }
 
@@ -4382,13 +4419,15 @@ bool fsr4_prepass_spirv_patch(
 
     /* 7. Build injected native 8x8 FP16 stem GEMM + BDA store */
     {
-        /* Load s1_bda and s1_w from meta_bda */
+        /* Load s1_bda, s1_w, and optional stem_w_bda from meta_bda */
         uint32_t ptr_meta = next_id++;
         uint32_t p_s1bda  = next_id++;
         uint32_t v_s1bda  = next_id++;
         uint32_t p_s1w    = next_id++;
         uint32_t v_s1w    = next_id++;
         uint32_t ptr_s1   = next_id++;
+        uint32_t w_base   = w_ssbo_ptr;
+        uint32_t w_ptr_ty = t_ptr_sb_u8;
         {
             uint32_t c2p[3] = { t_ptr_meta, ptr_meta, c_meta_bda };
             uint32_t ac0[4] = { t_ptr_u64, p_s1bda, ptr_meta, c0 };
@@ -4403,6 +4442,21 @@ bool fsr4_prepass_spirv_patch(
                 !emit_w(&injected_stem, SPV_OP_LOAD, ld1, 5U) ||
                 !emit_w(&injected_stem, SPV_OP_CONVERT_UTOPTR, s1p, 3U)) {
                 goto cleanup;
+            }
+            if (use_meta_stem_weights) {
+                uint32_t p_wbda = next_id++;
+                uint32_t v_wbda = next_id++;
+                uint32_t ptr_w  = next_id++;
+                uint32_t ac2[4] = { t_ptr_u64, p_wbda, ptr_meta, c2 };
+                uint32_t ld2[5] = { t_u64, v_wbda, p_wbda, SPV_MEM_ACCESS_ALIGNED, 8U };
+                uint32_t wp[3]  = { t_ptr_stem_w, ptr_w, v_wbda };
+                if (!emit_w(&injected_stem, SPV_OP_ACCESS_CHAIN, ac2, 4U) ||
+                    !emit_w(&injected_stem, SPV_OP_LOAD, ld2, 5U) ||
+                    !emit_w(&injected_stem, SPV_OP_CONVERT_UTOPTR, wp, 3U)) {
+                    goto cleanup;
+                }
+                w_base   = ptr_w;
+                w_ptr_ty = t_ptr_psb_u8;
             }
         }
 
@@ -4434,25 +4488,31 @@ bool fsr4_prepass_spirv_patch(
             }
         }
 
-        /* Load 2 FP32 biases from w_ssbo_ptr[1024, 1056] (RowMajor, stride=0) and convert to f16 8x8 */
+        /* Load 2 FP32 biases from w_base[1024, 1056] (RowMajor, stride=0) and convert to f16 8x8 */
         uint32_t bias_f16[2];
         const uint32_t bias_offs[2] = { c1024, c1056 };
         for (uint32_t n8 = 0U; n8 < 2U; ++n8) {
             uint32_t pb = next_id++;
             uint32_t bf = next_id++;
             uint32_t bh = next_id++;
-            uint32_t ac[5] = { t_ptr_sb_u8, pb, w_ssbo_ptr, c0, bias_offs[n8] };
-            uint32_t ld[6] = { t_cmat_acc_f32, bf, pb, c0, c0, SPV_MEM_ACCESS_NON_PRIVATE_POINTER };
+            uint32_t ac[5] = { w_ptr_ty, pb, w_base, c0, bias_offs[n8] };
             uint32_t cv[3] = { t_cmat_acc_f16, bh, bf };
-            if (!emit_w(&injected_stem, SPV_OP_ACCESS_CHAIN, ac, 5U) ||
-                !emit_w(&injected_stem, SPV_OP_COOP_MAT_LOAD_KHR, ld, 6U) ||
-                !emit_w(&injected_stem, SPV_OP_FCONVERT, cv, 3U)) {
-                goto cleanup;
+            if (!emit_w(&injected_stem, SPV_OP_ACCESS_CHAIN, ac, 5U)) goto cleanup;
+            if (use_meta_stem_weights) {
+                uint32_t ld[7] = {
+                    t_cmat_acc_f32, bf, pb, c0, c0,
+                    SPV_MEM_ACCESS_ALIGNED | SPV_MEM_ACCESS_NON_PRIVATE_POINTER, 16U
+                };
+                if (!emit_w(&injected_stem, SPV_OP_COOP_MAT_LOAD_KHR, ld, 7U)) goto cleanup;
+            } else {
+                uint32_t ld[6] = { t_cmat_acc_f32, bf, pb, c0, c0, SPV_MEM_ACCESS_NON_PRIVATE_POINTER };
+                if (!emit_w(&injected_stem, SPV_OP_COOP_MAT_LOAD_KHR, ld, 6U)) goto cleanup;
             }
+            if (!emit_w(&injected_stem, SPV_OP_FCONVERT, cv, 3U)) goto cleanup;
             bias_f16[n8] = bh;
         }
 
-        /* Load 8 weight 8x8 FP16 MatrixB tiles from w_ssbo_ptr (ColMajor, stride=32 bytes) */
+        /* Load 8 weight 8x8 FP16 MatrixB tiles from w_base (ColMajor, stride=32 bytes) */
         uint32_t w_mat[2][2][2]; /* [dy][k8][n8] */
         for (uint32_t dy = 0U; dy < 2U; ++dy) {
             for (uint32_t k8 = 0U; k8 < 2U; ++k8) {
@@ -4462,11 +4522,17 @@ bool fsr4_prepass_spirv_patch(
                     if (!emit_ok) goto cleanup;
                     uint32_t pw = next_id++;
                     uint32_t wm = next_id++;
-                    uint32_t ac[5] = { t_ptr_sb_u8, pw, w_ssbo_ptr, c0, c_off };
-                    uint32_t ld[6] = { t_cmat_b_f16, wm, pw, c1, c32, SPV_MEM_ACCESS_NON_PRIVATE_POINTER };
-                    if (!emit_w(&injected_stem, SPV_OP_ACCESS_CHAIN, ac, 5U) ||
-                        !emit_w(&injected_stem, SPV_OP_COOP_MAT_LOAD_KHR, ld, 6U)) {
-                        goto cleanup;
+                    uint32_t ac[5] = { w_ptr_ty, pw, w_base, c0, c_off };
+                    if (!emit_w(&injected_stem, SPV_OP_ACCESS_CHAIN, ac, 5U)) goto cleanup;
+                    if (use_meta_stem_weights) {
+                        uint32_t ld[7] = {
+                            t_cmat_b_f16, wm, pw, c1, c32,
+                            SPV_MEM_ACCESS_ALIGNED | SPV_MEM_ACCESS_NON_PRIVATE_POINTER, 16U
+                        };
+                        if (!emit_w(&injected_stem, SPV_OP_COOP_MAT_LOAD_KHR, ld, 7U)) goto cleanup;
+                    } else {
+                        uint32_t ld[6] = { t_cmat_b_f16, wm, pw, c1, c32, SPV_MEM_ACCESS_NON_PRIVATE_POINTER };
+                        if (!emit_w(&injected_stem, SPV_OP_COOP_MAT_LOAD_KHR, ld, 6U)) goto cleanup;
                     }
                     w_mat[dy][k8][n8] = wm;
                 }
@@ -4729,4 +4795,16 @@ cleanup:
     inst_list_free(&new_caps);
     inst_list_free(&orig);
     return ok;
+}
+
+bool fsr4_prepass_spirv_patch(
+    const uint32_t *in_words,
+    size_t in_word_count,
+    uint64_t meta_bda,
+    uint32_t **out_words,
+    size_t *out_word_count,
+    Fsr4PostpassPatchStats *out_stats)
+{
+    return fsr4_prepass_spirv_patch_ex(
+        in_words, in_word_count, meta_bda, false, out_words, out_word_count, out_stats);
 }

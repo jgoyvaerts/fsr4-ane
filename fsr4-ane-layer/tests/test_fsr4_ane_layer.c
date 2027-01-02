@@ -1153,6 +1153,14 @@ typedef struct RichMockState {
     VkPipeline      postpass_dispatch_pipes[8];
     uint32_t        head_meta_update_count;
     Fsr4PostpassHeadMeta last_head_meta;
+    uint32_t        prepass_meta_update_count;
+    Fsr4PrepassMeta last_prepass_meta;
+    uint32_t        prepass_stem_w_update_count;
+    VkBuffer        last_prepass_stem_w_buf;
+    uint8_t         last_prepass_stem_w_data[1088];
+    uint32_t        prepass_war_barrier_count;
+    VkBuffer        destroyed_buffers[256];
+    uint32_t        destroyed_buffers_count;
 
     /* Image-mode tile pack / stitch observations */
     uint32_t        tile_pack_pc_count;
@@ -1358,7 +1366,14 @@ static VKAPI_ATTR VkResult VKAPI_CALL rm_AllocateDescriptorSets(
     }
     return VK_SUCCESS;
 }
-static VKAPI_ATTR void VKAPI_CALL rm_DestroyBuffer(VkDevice d, VkBuffer b, const VkAllocationCallbacks *a) { (void)d; (void)b; (void)a; g_rm.destroy_buffer_calls++; }
+static VKAPI_ATTR void VKAPI_CALL rm_DestroyBuffer(VkDevice d, VkBuffer b, const VkAllocationCallbacks *a) {
+    (void)d; (void)a;
+    if (g_rm.destroyed_buffers_count < 256U) {
+        g_rm.destroyed_buffers[g_rm.destroyed_buffers_count] = b;
+    }
+    g_rm.destroyed_buffers_count++;
+    g_rm.destroy_buffer_calls++;
+}
 static VKAPI_ATTR void VKAPI_CALL rm_FreeMemory(VkDevice d, VkDeviceMemory m, const VkAllocationCallbacks *a) {
     (void)d; (void)a;
     g_rm.free_memory_calls++;
@@ -1727,6 +1742,10 @@ static VKAPI_ATTR void VKAPI_CALL rm_CmdPipelineBarrier(
     if (mc == 1U && d == VK_PIPELINE_STAGE_ALL_COMMANDS_BIT) {
         g_rm.saw_all_commands_post_unpack_barrier = true;
     }
+    if (mc == 0U && s == VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT &&
+        d == VK_PIPELINE_STAGE_TRANSFER_BIT) {
+        g_rm.prepass_war_barrier_count++;
+    }
     if (mc == 1U && d == VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT &&
         (s & VK_PIPELINE_STAGE_TRANSFER_BIT) != 0U) {
         if (g_rm.pre_barrier_calls < 16U) {
@@ -1756,12 +1775,23 @@ static VKAPI_ATTR void VKAPI_CALL rm_CmdUpdateBuffer(VkCommandBuffer c, VkBuffer
     if (pData && s > 0U) {
         size_t copy_n = (s < sizeof(g_rm.last_update_words)) ? (size_t)s : sizeof(g_rm.last_update_words);
         memcpy(g_rm.last_update_words, pData, copy_n);
+        if (s == sizeof(g_rm.last_prepass_stem_w_data)) {
+            g_rm.prepass_stem_w_update_count++;
+            g_rm.last_prepass_stem_w_buf = b;
+            memcpy(g_rm.last_prepass_stem_w_data, pData, sizeof(g_rm.last_prepass_stem_w_data));
+        }
         if (s == sizeof(Fsr4PostpassHeadMeta)) {
             Fsr4PostpassHeadMeta m;
             memcpy(&m, pData, sizeof(m));
             if (m.magic == FSR4_POSTPASS_HEAD_META_MAGIC) {
                 g_rm.head_meta_update_count++;
                 g_rm.last_head_meta = m;
+            }
+            Fsr4PrepassMeta pm;
+            memcpy(&pm, pData, sizeof(pm));
+            if (pm.magic == FSR4_PREPASS_META_MAGIC) {
+                g_rm.prepass_meta_update_count++;
+                g_rm.last_prepass_meta = pm;
             }
         }
     }
@@ -8516,6 +8546,421 @@ static void test_fsr4_lite_extract_and_exactness(void) {
     }
 }
 
+static void test_int8_lite_runtime_wiring_and_fallback(void) {
+    /* 1. Default full 4.1.0 vs opt-in AURORA_FSR4_ANE_MODEL=lite parsing */
+    unsetenv("AURORA_FSR4_ANE_MODEL");
+    CHECK(!vk_hybrid_wants_lite_model());
+    setenv("AURORA_FSR4_ANE_MODEL", "full", 1);
+    CHECK(!vk_hybrid_wants_lite_model());
+    setenv("AURORA_FSR4_ANE_MODEL", "lite", 1);
+    CHECK(vk_hybrid_wants_lite_model());
+    setenv("AURORA_FSR4_ANE_MODEL", "INT8_LITE", 1);
+    CHECK(vk_hybrid_wants_lite_model());
+
+    /* 2. Cache key separation (fsr4_lite_* vs fsr4_*) and clean fallback to full 4.1.0 */
+    const char *tmp_base = getenv("TMPDIR");
+    if (!tmp_base || tmp_base[0] == '\0') tmp_base = "/tmp";
+    char dir[256];
+    snprintf(dir, sizeof(dir), "%s/fsr4_lite_rt_XXXXXX", tmp_base);
+    CHECK(mkdtemp(dir) != NULL);
+
+    char full_p1[384], lite_p1[384], lite_def[384], full_def[384], dll_full[384], resolved[512];
+    snprintf(full_p1, sizeof(full_p1), "%s/fsr4_default_p1.fsr4w", dir);
+    snprintf(lite_p1, sizeof(lite_p1), "%s/fsr4_lite_default_p1.fsr4w", dir);
+    snprintf(lite_def, sizeof(lite_def), "%s/fsr4_lite_default.fsr4w", dir);
+    snprintf(full_def, sizeof(full_def), "%s/fsr4_default.fsr4w", dir);
+    snprintf(dll_full, sizeof(dll_full), "%s/amdxcffx64.dll", dir);
+
+    fsr4_hybrid_weights_t syn_full, syn_lite;
+    CHECK(fsr4_hybrid_weights_init_synthetic(256u, &syn_full));
+    CHECK(fsr4_hybrid_weights_init_synthetic_lite(256u, &syn_lite));
+    CHECK(fsr4_hybrid_save_weights_cache(&syn_full, full_p1));
+    CHECK(fsr4_hybrid_save_weights_cache(&syn_lite, lite_p1));
+    CHECK(fsr4_hybrid_save_weights_cache(&syn_lite, lite_def));
+    CHECK(create_synthetic_fsr4_dll(dll_full)); /* Full-only DLL lacking INT8 Lite */
+    fsr4_hybrid_weights_free(&syn_full);
+    fsr4_hybrid_weights_free(&syn_lite);
+
+    setenv("AURORA_FSR4_ANE_CACHE_DIR", dir, 1);
+    unsetenv("AURORA_FSR4_ANE_WEIGHTS");
+    setenv("AURORA_FSR4_DLL", dll_full, 1);
+    fsr4_dll_extract_reset_cache();
+
+    /* Default unset -> resolves full fsr4_default_p1.fsr4w */
+    unsetenv("AURORA_FSR4_ANE_MODEL");
+    bool used_fb = false;
+    CHECK(vk_hybrid_resolve_weights_path_preset(dir, 0ULL, true, 1U, &used_fb, resolved, sizeof(resolved)) == 0);
+    CHECK(strcmp(resolved, full_p1) == 0);
+
+    /* Opt-in lite -> resolves separate fsr4_lite_default_p1.fsr4w */
+    setenv("AURORA_FSR4_ANE_MODEL", "lite", 1);
+    CHECK(vk_hybrid_resolve_weights_path_preset(dir, 0ULL, true, 1U, &used_fb, resolved, sizeof(resolved)) == 0);
+    CHECK(strcmp(resolved, lite_p1) == 0);
+
+    /* Remove Lite cache file with full-only DLL -> cleanly falls back to full 4.1.0! */
+    unlink(lite_p1);
+    fsr4_dll_extract_reset_cache();
+    CHECK(vk_hybrid_resolve_weights_path_preset(dir, 0ULL, true, 1U, &used_fb, resolved, sizeof(resolved)) == 0);
+    CHECK(strcmp(resolved, full_p1) == 0);
+
+    /* Restore Lite cache file for runtime dispatch tests */
+    CHECK(fsr4_hybrid_weights_init_synthetic_lite(256u, &syn_lite));
+    CHECK(fsr4_hybrid_save_weights_cache(&syn_lite, lite_p1));
+    fsr4_hybrid_weights_free(&syn_lite);
+
+    /* 3. Runtime route selection, stem_w_bda prepass metadata, and 4-dispatch rec_gpu_unet_lite_bda() */
+    VkInstance inst = VK_NULL_HANDLE;
+    VkDevice dev = VK_NULL_HANDLE;
+    VkQueue queue = VK_NULL_HANDLE;
+    VkCommandPool pool = VK_NULL_HANDLE;
+    DeviceData *dd = setup_rich_mock_device(true, 2U, &inst, &dev, &queue, &pool);
+    CHECK(dd != NULL);
+    dd->gpu_fp16_supported = true;
+    dd->gpu_cmat_f16_8x8 = true;
+    dd->bda_supported = true;
+    dd->shader_int64_supported = true;
+    dd->cmat_prepass_enabled = true;
+    dd->cmat_postpass_enabled = true;
+    dd->gpu_cores = 20U;
+
+    /* 3a. Scratch post-stem + prepass_bda + postpass_bda with AURORA_FSR4_ANE_MODEL=lite */
+    Fsr4AneSentinelHeader hdr;
+    memset(&hdr, 0, sizeof(hdr));
+    hdr.magic = FSR4_ANE_MAGIC;
+    hdr.version = FSR4_ANE_PROTOCOL_VERSION;
+    hdr.width = 1920U;
+    hdr.height = 1080U;
+    hdr.in_channels = 16U;
+    hdr.out_channels = 16U;
+    hdr.mode = FSR4_ANE_MODE_AUTO;
+    hdr.flags = FSR4_ANE_FLAG_SCRATCH_POST_STEM |
+                FSR4_ANE_FLAG_INPUT_IS_BUFFER |
+                FSR4_ANE_FLAG_OUTPUT_IS_BUFFER;
+    hdr.reserved0 = 32768U; /* row_stride_bytes */
+    hdr.reserved1 = fsr4_ane_pack_scratch_reserved1_preset(4U, 4U, 1U, true, 1U);
+    fsr4_ane_header_finalize(&hdr);
+
+    Fsr4AneGeometry geom;
+    CHECK(fsr4_ane_validate_header(&hdr, &geom));
+
+    Fsr4AneBoundResources res;
+    memset(&res, 0, sizeof(res));
+    res.input_is_buffer = true;
+    res.output_is_buffer = true;
+    res.in_buffer = (VkBuffer)(uintptr_t)0x61001ULL;
+    res.in_offset = 0ULL;
+    res.in_range = 32ULL * 1024ULL * 1024ULL;
+    res.out_buffer = (VkBuffer)(uintptr_t)0x61002ULL;
+    res.out_offset = 0ULL;
+    res.out_range = 32ULL * 1024ULL * 1024ULL;
+    res.status_buffer = (VkBuffer)(uintptr_t)0x61003ULL;
+
+    setenv("AURORA_FSR4_ANE_MODEL", "lite", 1);
+    VkHybridRoutePlan plan;
+    CHECK(vk_hybrid_prepare_route(dd, &hdr, &geom, &res, &plan));
+    CHECK(plan.route == VK_HYBRID_ROUTE_GPU_FP16);
+    CHECK(dd->hybrid.weights_loaded);
+    CHECK(dd->hybrid.loaded_is_lite);
+    CHECK(dd->hybrid.use_cmat_bda);
+    CHECK(dd->hybrid.prepass_stem_w_bda != 0ULL);
+
+    /* Arm prepass + postpass head BDA and verify Fsr4PrepassMeta carries Lite stem_w_bda */
+    CHECK(vk_hybrid_arm_prepass_s1(dd, 960U, 540U));
+    CHECK(vk_hybrid_ensure_postpass_head_ready(dd, &hdr, 960U, 540U));
+    g_rm.prepass_meta_update_count = 0U;
+    uint32_t ps1_w = 0U, ps1_h = 0U;
+    VkCommandBuffer app_cmd = (VkCommandBuffer)&g_rm.cmd_objs[0];
+    CHECK(vk_hybrid_try_prepare_prepass_cmd(dd, app_cmd, 30U, 540U, &ps1_w, &ps1_h));
+    CHECK(ps1_w == 960U && ps1_h == 540U);
+    CHECK(g_rm.prepass_meta_update_count == 1U);
+    CHECK(g_rm.last_prepass_meta.s1_bda == dd->hybrid.prepass_s1_bda);
+    CHECK(g_rm.last_prepass_meta.stem_w_bda == dd->hybrid.prepass_stem_w_bda);
+
+    /* Record Lite GPU U-Net with prepass_bda + postpass_bda -> EXACTLY 4 dispatches! */
+    g_rm.dispatch_calls = 0U;
+    VkCommandBuffer out_cmd = VK_NULL_HANDLE;
+    CHECK(vk_hybrid_record_gpu_unet_cmd(
+        dd, 0U, 0U, 0U, hdr.height, 0U, true, false, true, true, &hdr, &res, &out_cmd));
+    CHECK(out_cmd != VK_NULL_HANDLE);
+    CHECK(g_rm.dispatch_calls == 4U);
+
+    /* 3b. Pre-stem 7-ch image input with Lite -> stem_s2d_cmat + 4-dispatch U-Net = 5 dispatches! */
+    Fsr4AneSentinelHeader img_hdr;
+    memset(&img_hdr, 0, sizeof(img_hdr));
+    img_hdr.magic = FSR4_ANE_MAGIC;
+    img_hdr.version = FSR4_ANE_PROTOCOL_VERSION;
+    img_hdr.width = 1920U;
+    img_hdr.height = 1080U;
+    img_hdr.in_channels = 7U;
+    img_hdr.out_channels = 8U;
+    img_hdr.mode = FSR4_ANE_MODE_AUTO;
+    img_hdr.reserved1 = fsr4_ane_pack_scratch_reserved1_preset(0U, 0U, 0U, true, 1U);
+    fsr4_ane_header_finalize(&img_hdr);
+    Fsr4AneGeometry img_geom;
+    CHECK(fsr4_ane_validate_header(&img_hdr, &img_geom));
+    Fsr4AneBoundResources img_res;
+    memset(&img_res, 0, sizeof(img_res));
+    img_res.in_views[0] = (VkImageView)(uintptr_t)0x71001ULL;
+    img_res.in_views[1] = (VkImageView)(uintptr_t)0x71002ULL;
+    img_res.out_views[0] = (VkImageView)(uintptr_t)0x71003ULL;
+    img_res.out_views[1] = (VkImageView)(uintptr_t)0x71004ULL;
+    img_res.status_buffer = (VkBuffer)(uintptr_t)0x61003ULL;
+
+    CHECK(vk_hybrid_prepare_route(dd, &img_hdr, &img_geom, &img_res, &plan));
+    CHECK(plan.route == VK_HYBRID_ROUTE_GPU_FP16);
+    CHECK(dd->hybrid.loaded_is_lite);
+    g_rm.dispatch_calls = 0U;
+    CHECK(vk_hybrid_record_gpu_unet_cmd(
+        dd, 1U, 0U, 0U, img_hdr.height, 0U, true, false, false, false, &img_hdr, &img_res, &out_cmd));
+    CHECK(g_rm.dispatch_calls == 5U);
+
+    /* 3c. Unset AURORA_FSR4_ANE_MODEL -> switches back to full 4.1.0 (11 Wave-4 dispatches w/ prepass+postpass BDA)! */
+    unsetenv("AURORA_FSR4_ANE_MODEL");
+    CHECK(vk_hybrid_prepare_route(dd, &hdr, &geom, &res, &plan));
+    CHECK(!dd->hybrid.loaded_is_lite);
+    g_rm.dispatch_calls = 0U;
+    CHECK(vk_hybrid_record_gpu_unet_cmd(
+        dd, 2U, 0U, 0U, hdr.height, 0U, true, false, true, true, &hdr, &res, &out_cmd));
+    CHECK(g_rm.dispatch_calls == 11U);
+
+    /* Cleanup */
+    PFN_vkDestroyCommandPool pfn_dcp = (PFN_vkDestroyCommandPool)vkGetDeviceProcAddr(dev, "vkDestroyCommandPool");
+    PFN_vkDestroyDevice pfn_dd = (PFN_vkDestroyDevice)vkGetDeviceProcAddr(dev, "vkDestroyDevice");
+    PFN_vkDestroyInstance pfn_di = (PFN_vkDestroyInstance)vkGetInstanceProcAddr(inst, "vkDestroyInstance");
+    pfn_dcp(dev, pool, NULL);
+    pfn_dd(dev, NULL);
+    pfn_di(inst, NULL);
+
+    unsetenv("AURORA_FSR4_ANE_MODEL");
+    unsetenv("AURORA_FSR4_ANE_CACHE_DIR");
+    unsetenv("AURORA_FSR4_DLL");
+    fsr4_dll_extract_reset_cache();
+    unlink(full_p1);
+    unlink(full_def);
+    unlink(lite_p1);
+    unlink(lite_def);
+    unlink(dll_full);
+    rmdir(dir);
+}
+
+static void test_lite_stem_buffer_persistence_and_null_dispatch_guards(void) {
+    /* Verify:
+     *  1. Default full 4.1.0 path has ZERO stem buffer allocation, ZERO WaR
+     *     barrier, and ZERO b_prepass_stem_w CmdUpdateBuffer overhead.
+     *  2. Opt-in Lite allocates persistent b_prepass_stem_w once per device
+     *     (never destroyed/reallocated on preset/model switches -> zero GPU UAF),
+     *     updates it inline via CmdUpdateBuffer + WaR/RaW barriers, and frees it
+     *     at vkDestroyDevice.
+     *  3. Missing CmdUpdateBuffer / CmdPipelineBarrier / MapMemory / UnmapMemory
+     *     dispatch entries fail closed cleanly. */
+    const char *tmp_base = getenv("TMPDIR");
+    if (!tmp_base || tmp_base[0] == '\0') tmp_base = "/tmp";
+    char dir[256];
+    snprintf(dir, sizeof(dir), "%s/fsr4_lite_persist_XXXXXX", tmp_base);
+    CHECK(mkdtemp(dir) != NULL);
+
+    char lite_p1[384], lite_p5[384], full_p1[384];
+    snprintf(lite_p1, sizeof(lite_p1), "%s/fsr4_lite_default_p1.fsr4w", dir);
+    snprintf(lite_p5, sizeof(lite_p5), "%s/fsr4_lite_default_p5.fsr4w", dir);
+    snprintf(full_p1, sizeof(full_p1), "%s/fsr4_default_p1.fsr4w", dir);
+
+    fsr4_hybrid_weights_t w_l1, w_l5, w_f1;
+    CHECK(fsr4_hybrid_weights_init_synthetic_lite(256u, &w_l1));
+    CHECK(fsr4_hybrid_weights_init_synthetic_lite(256u, &w_l5));
+    /* Perturb preset 5 stem bias so packed 1,088B stem initbuf differs measurably from preset 1 */
+    float *l5_stem_b = (float *)fsr4_hybrid_layer_b(&w_l5, FSR4_LAYER_STEM);
+    CHECK(l5_stem_b != NULL);
+    l5_stem_b[0] += 0.375f;
+    CHECK(fsr4_hybrid_weights_init_synthetic(256u, &w_f1));
+    CHECK(fsr4_hybrid_save_weights_cache(&w_l1, lite_p1));
+    CHECK(fsr4_hybrid_save_weights_cache(&w_l5, lite_p5));
+    CHECK(fsr4_hybrid_save_weights_cache(&w_f1, full_p1));
+    fsr4_hybrid_weights_free(&w_l1);
+    fsr4_hybrid_weights_free(&w_l5);
+    fsr4_hybrid_weights_free(&w_f1);
+
+    setenv("AURORA_FSR4_ANE_CACHE_DIR", dir, 1);
+    unsetenv("AURORA_FSR4_ANE_WEIGHTS");
+    unsetenv("AURORA_FSR4_DLL");
+    unsetenv("AURORA_FSR4_ANE_MODEL");
+
+    VkInstance inst = VK_NULL_HANDLE;
+    VkDevice dev = VK_NULL_HANDLE;
+    VkQueue queue = VK_NULL_HANDLE;
+    VkCommandPool pool = VK_NULL_HANDLE;
+    DeviceData *dd = setup_rich_mock_device(true, 2U, &inst, &dev, &queue, &pool);
+    CHECK(dd != NULL);
+    dd->gpu_fp16_supported = true;
+    dd->gpu_cmat_f16_8x8 = true;
+    dd->bda_supported = true;
+    dd->shader_int64_supported = true;
+    dd->cmat_prepass_enabled = true;
+    dd->cmat_postpass_enabled = true;
+    dd->gpu_cores = 20U;
+
+    Fsr4AneSentinelHeader hdr;
+    memset(&hdr, 0, sizeof(hdr));
+    hdr.magic = FSR4_ANE_MAGIC;
+    hdr.version = FSR4_ANE_PROTOCOL_VERSION;
+    hdr.width = 1920U;
+    hdr.height = 1080U;
+    hdr.in_channels = 16U;
+    hdr.out_channels = 16U;
+    hdr.mode = FSR4_ANE_MODE_AUTO;
+    hdr.flags = FSR4_ANE_FLAG_SCRATCH_POST_STEM |
+                FSR4_ANE_FLAG_INPUT_IS_BUFFER |
+                FSR4_ANE_FLAG_OUTPUT_IS_BUFFER;
+    hdr.reserved0 = 32768U;
+    hdr.reserved1 = fsr4_ane_pack_scratch_reserved1_preset(4U, 4U, 1U, true, 1U);
+    fsr4_ane_header_finalize(&hdr);
+
+    Fsr4AneGeometry geom;
+    CHECK(fsr4_ane_validate_header(&hdr, &geom));
+
+    Fsr4AneBoundResources res;
+    memset(&res, 0, sizeof(res));
+    res.input_is_buffer = true;
+    res.output_is_buffer = true;
+    res.in_buffer = (VkBuffer)(uintptr_t)0x62001ULL;
+    res.in_range = 32ULL * 1024ULL * 1024ULL;
+    res.out_buffer = (VkBuffer)(uintptr_t)0x62002ULL;
+    res.out_range = 32ULL * 1024ULL * 1024ULL;
+    res.status_buffer = (VkBuffer)(uintptr_t)0x62003ULL;
+
+    /* 1. Default full 4.1.0: zero stem buffer allocation, zero WaR barrier, zero stem_w upload */
+    VkHybridRoutePlan plan;
+    CHECK(vk_hybrid_prepare_route(dd, &hdr, &geom, &res, &plan));
+    CHECK(!dd->hybrid.b_prepass_stem_w.valid);
+    CHECK(dd->hybrid.prepass_stem_w_bda == 0ULL);
+
+    CHECK(vk_hybrid_arm_prepass_s1(dd, 960U, 540U));
+    g_rm.prepass_meta_update_count = 0U;
+    g_rm.prepass_stem_w_update_count = 0U;
+    g_rm.prepass_war_barrier_count = 0U;
+    g_rm.destroyed_buffers_count = 0U;
+
+    VkCommandBuffer app_cmd = (VkCommandBuffer)&g_rm.cmd_objs[0];
+    uint32_t ps1_w = 0U, ps1_h = 0U;
+    CHECK(vk_hybrid_try_prepare_prepass_cmd(dd, app_cmd, 30U, 540U, &ps1_w, &ps1_h));
+    CHECK(g_rm.prepass_war_barrier_count == 0U);
+    CHECK(g_rm.prepass_stem_w_update_count == 0U);
+    CHECK(g_rm.prepass_meta_update_count == 1U);
+    CHECK(g_rm.last_prepass_meta.stem_w_bda == 0ULL);
+
+    /* 2. Opt-in Lite: allocates persistent b_prepass_stem_w once, inline-updates with WaR+RaW */
+    setenv("AURORA_FSR4_ANE_MODEL", "lite", 1);
+    CHECK(vk_hybrid_prepare_route(dd, &hdr, &geom, &res, &plan));
+    CHECK(dd->hybrid.b_prepass_stem_w.valid);
+    CHECK(dd->hybrid.prepass_stem_w_bda != 0ULL);
+    CHECK(dd->hybrid.prepass_stem_initbuf_valid);
+    VkBuffer stem_buf_0 = dd->hybrid.b_prepass_stem_w.buffer;
+    uint64_t stem_bda_0 = dd->hybrid.prepass_stem_w_bda;
+
+    g_rm.prepass_meta_update_count = 0U;
+    g_rm.prepass_stem_w_update_count = 0U;
+    g_rm.prepass_war_barrier_count = 0U;
+    g_rm.destroyed_buffers_count = 0U;
+
+    CHECK(vk_hybrid_try_prepare_prepass_cmd(dd, app_cmd, 30U, 540U, &ps1_w, &ps1_h));
+    CHECK(g_rm.prepass_war_barrier_count == 1U);
+    CHECK(g_rm.prepass_stem_w_update_count == 1U);
+    CHECK(g_rm.last_prepass_stem_w_buf == stem_buf_0);
+    CHECK(g_rm.prepass_meta_update_count == 1U);
+    CHECK(g_rm.last_prepass_meta.stem_w_bda == stem_bda_0);
+    uint8_t p1_stem_bytes[1088];
+    memcpy(p1_stem_bytes, g_rm.last_prepass_stem_w_data, sizeof(p1_stem_bytes));
+
+    /* Switch preset 1 -> preset 5: b_prepass_stem_w MUST NOT be destroyed/reallocated! */
+    hdr.reserved1 = fsr4_ane_pack_scratch_reserved1_preset(4U, 4U, 1U, true, 5U);
+    fsr4_ane_header_finalize(&hdr);
+    CHECK(fsr4_ane_validate_header(&hdr, &geom));
+    CHECK(vk_hybrid_prepare_route(dd, &hdr, &geom, &res, &plan));
+    CHECK(dd->hybrid.b_prepass_stem_w.buffer == stem_buf_0);
+    CHECK(dd->hybrid.prepass_stem_w_bda == stem_bda_0);
+    for (uint32_t i = 0U; i < g_rm.destroyed_buffers_count; ++i) {
+        CHECK(g_rm.destroyed_buffers[i] != stem_buf_0);
+    }
+
+    /* Next app CB inline-updates persistent b_prepass_stem_w with new preset-5 bytes */
+    CHECK(vk_hybrid_try_prepare_prepass_cmd(dd, app_cmd, 30U, 540U, &ps1_w, &ps1_h));
+    CHECK(g_rm.prepass_war_barrier_count == 2U);
+    CHECK(g_rm.prepass_stem_w_update_count == 2U);
+    CHECK(g_rm.last_prepass_stem_w_buf == stem_buf_0);
+    CHECK(g_rm.last_prepass_meta.stem_w_bda == stem_bda_0);
+    CHECK(memcmp(g_rm.last_prepass_stem_w_data, p1_stem_bytes, sizeof(p1_stem_bytes)) != 0);
+
+    /* Switch Lite -> Full 4.1.0: keeps b_prepass_stem_w alive AND emits 0 WaR / 0 stem_w updates */
+    unsetenv("AURORA_FSR4_ANE_MODEL");
+    hdr.reserved1 = fsr4_ane_pack_scratch_reserved1_preset(4U, 4U, 1U, true, 1U);
+    fsr4_ane_header_finalize(&hdr);
+    CHECK(vk_hybrid_prepare_route(dd, &hdr, &geom, &res, &plan));
+    CHECK(dd->hybrid.b_prepass_stem_w.buffer == stem_buf_0);
+    CHECK(dd->hybrid.prepass_stem_w_bda == stem_bda_0);
+    for (uint32_t i = 0U; i < g_rm.destroyed_buffers_count; ++i) {
+        CHECK(g_rm.destroyed_buffers[i] != stem_buf_0);
+    }
+    CHECK(vk_hybrid_try_prepare_prepass_cmd(dd, app_cmd, 30U, 540U, &ps1_w, &ps1_h));
+    CHECK(g_rm.prepass_war_barrier_count == 2U);
+    CHECK(g_rm.prepass_stem_w_update_count == 2U);
+    CHECK(g_rm.last_prepass_meta.stem_w_bda == 0ULL);
+
+    /* 3. Fail closed when CmdUpdateBuffer / CmdPipelineBarrier / MapMemory / UnmapMemory is NULL */
+    setenv("AURORA_FSR4_ANE_MODEL", "lite", 1);
+    CHECK(vk_hybrid_prepare_route(dd, &hdr, &geom, &res, &plan));
+
+    PFN_vkCmdUpdateBuffer saved_upd = dd->vt.CmdUpdateBuffer;
+    dd->vt.CmdUpdateBuffer = NULL;
+    CHECK(!vk_hybrid_try_prepare_prepass_cmd(dd, app_cmd, 30U, 540U, &ps1_w, &ps1_h));
+    dd->vt.CmdUpdateBuffer = saved_upd;
+
+    PFN_vkCmdPipelineBarrier saved_bar = dd->vt.CmdPipelineBarrier;
+    dd->vt.CmdPipelineBarrier = NULL;
+    CHECK(!vk_hybrid_try_prepare_prepass_cmd(dd, app_cmd, 30U, 540U, &ps1_w, &ps1_h));
+    dd->vt.CmdPipelineBarrier = saved_bar;
+
+    /* Fail closed in Lite mode if CPU stem initbuf is not valid */
+    dd->hybrid.prepass_stem_initbuf_valid = false;
+    CHECK(!vk_hybrid_try_prepare_prepass_cmd(dd, app_cmd, 30U, 540U, &ps1_w, &ps1_h));
+    dd->hybrid.prepass_stem_initbuf_valid = true;
+
+    /* Fail closed in ensure_weights_loaded when MapMemory or UnmapMemory is NULL */
+    hdr.reserved1 = fsr4_ane_pack_scratch_reserved1_preset(4U, 4U, 1U, true, 5U);
+    fsr4_ane_header_finalize(&hdr);
+    PFN_vkMapMemory saved_map = dd->vt.MapMemory;
+    dd->vt.MapMemory = NULL;
+    CHECK(!vk_hybrid_prepare_route(dd, &hdr, &geom, &res, &plan));
+    dd->vt.MapMemory = saved_map;
+
+    PFN_vkUnmapMemory saved_unmap = dd->vt.UnmapMemory;
+    dd->vt.UnmapMemory = NULL;
+    CHECK(!vk_hybrid_prepare_route(dd, &hdr, &geom, &res, &plan));
+    dd->vt.UnmapMemory = saved_unmap;
+
+    /* Destroy device -> persistent b_prepass_stem_w IS cleanly destroyed at teardown */
+    g_rm.destroyed_buffers_count = 0U;
+    PFN_vkDestroyCommandPool pfn_dcp = (PFN_vkDestroyCommandPool)vkGetDeviceProcAddr(dev, "vkDestroyCommandPool");
+    PFN_vkDestroyDevice pfn_dd = (PFN_vkDestroyDevice)vkGetDeviceProcAddr(dev, "vkDestroyDevice");
+    PFN_vkDestroyInstance pfn_di = (PFN_vkDestroyInstance)vkGetInstanceProcAddr(inst, "vkDestroyInstance");
+    pfn_dcp(dev, pool, NULL);
+    pfn_dd(dev, NULL);
+    pfn_di(inst, NULL);
+    bool saw_stem_destroyed = false;
+    for (uint32_t i = 0U; i < g_rm.destroyed_buffers_count; ++i) {
+        if (g_rm.destroyed_buffers[i] == stem_buf_0) {
+            saw_stem_destroyed = true;
+            break;
+        }
+    }
+    CHECK(saw_stem_destroyed);
+
+    unsetenv("AURORA_FSR4_ANE_MODEL");
+    unsetenv("AURORA_FSR4_ANE_CACHE_DIR");
+    unlink(lite_p1);
+    unlink(lite_p5);
+    unlink(full_p1);
+    rmdir(dir);
+}
+
 int main(void) {
     RUN_TEST(test_sentinel_pure_ane_1080p_1440p);
     RUN_TEST(test_sentinel_hybrid_modes_and_rejections);
@@ -8563,6 +9008,8 @@ int main(void) {
     RUN_TEST(test_push_desc_inline_retention_and_heap_fallback);
     RUN_TEST(test_exec_timeline_eagain_wait_available_retry);
     RUN_TEST(test_fsr4_lite_extract_and_exactness);
+    RUN_TEST(test_int8_lite_runtime_wiring_and_fallback);
+    RUN_TEST(test_lite_stem_buffer_persistence_and_null_dispatch_guards);
 
     printf("\nSummary: %d passed, %d failed\n", g_passed, g_failed);
     return (g_failed == 0) ? 0 : 1;

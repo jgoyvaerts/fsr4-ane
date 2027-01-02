@@ -43,7 +43,9 @@ typedef struct Fsr4PrepassMeta {
     uint32_t s1_w;        /* offset 8:  S1 width (divisible by 32) */
     uint32_t s1_h;        /* offset 12: S1 height */
     uint32_t magic;       /* offset 16: FSR4_PREPASS_META_MAGIC */
-    uint32_t reserved[11];
+    uint32_t _pad0;       /* offset 20: 8-byte alignment for stem_w_bda */
+    uint64_t stem_w_bda;  /* offset 24: optional BDA of 1088B InitializerBuffer stem weights+bias */
+    uint32_t reserved[8];
 } Fsr4PrepassMeta;
 
 _Static_assert(sizeof(Fsr4PrepassMeta) == 64U, "Fsr4PrepassMeta must be 64 bytes");
@@ -86,6 +88,18 @@ bool fsr4_prepass_spirv_patch(
     const uint32_t *in_words,
     size_t in_word_count,
     uint64_t meta_bda,
+    uint32_t **out_words,
+    size_t *out_word_count,
+    Fsr4PostpassPatchStats *out_stats);
+
+/* Extended prepass patcher: when `use_meta_stem_weights` is true, loads the 1,088-byte
+ * InitializerBuffer stem weights+bias via `Fsr4PrepassMeta.stem_w_bda` (offset 24) instead
+ * of AMD's bound InitializerBuffer SSBO (used for opt-in AURORA_FSR4_ANE_MODEL=lite). */
+bool fsr4_prepass_spirv_patch_ex(
+    const uint32_t *in_words,
+    size_t in_word_count,
+    uint64_t meta_bda,
+    bool use_meta_stem_weights,
     uint32_t **out_words,
     size_t *out_word_count,
     Fsr4PostpassPatchStats *out_stats);

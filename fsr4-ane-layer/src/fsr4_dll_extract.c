@@ -1557,6 +1557,7 @@ static char            g_neg_cache_dir[384];
 static char            g_neg_dll_env[384];
 static uint64_t        g_neg_model_hash = 0ULL;
 static uint8_t         g_neg_preset_mask = 0U;
+static uint8_t         g_neg_lite_preset_mask = 0U;
 
 void fsr4_dll_extract_reset_cache(void) {
     pthread_mutex_lock(&g_extract_lock);
@@ -1564,6 +1565,7 @@ void fsr4_dll_extract_reset_cache(void) {
     g_neg_dll_env[0] = '\0';
     g_neg_model_hash = 0ULL;
     g_neg_preset_mask = 0U;
+    g_neg_lite_preset_mask = 0U;
     pthread_mutex_unlock(&g_extract_lock);
 }
 
@@ -1577,11 +1579,12 @@ static const char *provider_name(Fsr4ProviderKind prov) {
     }
 }
 
-int fsr4_dll_auto_extract_to_cache(
+static int fsr4_dll_auto_extract_common(
     const char *cache_dir,
     uint64_t model_hash,
     bool has_preset,
     uint32_t preset,
+    bool want_lite,
     char *out_path,
     size_t out_path_size)
 {
@@ -1604,28 +1607,33 @@ int fsr4_dll_auto_extract_to_cache(
         snprintf(g_neg_dll_env, sizeof(g_neg_dll_env), "%s", env_key);
         g_neg_model_hash = model_hash;
         g_neg_preset_mask = 0U;
-    } else if ((g_neg_preset_mask & preset_bit) != 0U) {
-        pthread_mutex_unlock(&g_extract_lock);
-        return -ENOENT;
+        g_neg_lite_preset_mask = 0U;
+    } else {
+        uint8_t mask = want_lite ? g_neg_lite_preset_mask : g_neg_preset_mask;
+        if ((mask & preset_bit) != 0U) {
+            pthread_mutex_unlock(&g_extract_lock);
+            return -ENOENT;
+        }
     }
 
+    const char *prefix = want_lite ? "fsr4_lite" : "fsr4";
     char dst_path[512];
     int n = 0;
     if (has_preset) {
         if (model_hash != 0ULL) {
-            n = snprintf(dst_path, sizeof(dst_path), "%s/fsr4_%016llx_p%u.fsr4w",
-                         cache_dir, (unsigned long long)model_hash, target_preset);
+            n = snprintf(dst_path, sizeof(dst_path), "%s/%s_%016llx_p%u.fsr4w",
+                         cache_dir, prefix, (unsigned long long)model_hash, target_preset);
         } else {
-            n = snprintf(dst_path, sizeof(dst_path), "%s/fsr4_default_p%u.fsr4w",
-                         cache_dir, target_preset);
+            n = snprintf(dst_path, sizeof(dst_path), "%s/%s_default_p%u.fsr4w",
+                         cache_dir, prefix, target_preset);
         }
     } else {
         if (model_hash != 0ULL) {
-            n = snprintf(dst_path, sizeof(dst_path), "%s/fsr4_%016llx.fsr4w",
-                         cache_dir, (unsigned long long)model_hash);
+            n = snprintf(dst_path, sizeof(dst_path), "%s/%s_%016llx.fsr4w",
+                         cache_dir, prefix, (unsigned long long)model_hash);
         } else {
-            n = snprintf(dst_path, sizeof(dst_path), "%s/fsr4_default.fsr4w",
-                         cache_dir);
+            n = snprintf(dst_path, sizeof(dst_path), "%s/%s_default.fsr4w",
+                         cache_dir, prefix);
         }
     }
     if (n <= 0 || (size_t)n >= sizeof(dst_path)) {
@@ -1643,13 +1651,15 @@ int fsr4_dll_auto_extract_to_cache(
     CandidateList cl;
     collect_dll_candidates(&cl);
 
+    size_t min_dll_bytes = want_lite ? REAL_FSR4_LITE_USED_SIZE : REAL_FSR4_FULL_USED_SIZE;
+
     /* If model_hash != 0 and multiple candidates exist, prefer an exact SHA-256 prefix match. */
     int matched_idx = -1;
     if (model_hash != 0ULL && cl.count > 1U) {
         for (uint32_t i = 0; i < cl.count; ++i) {
             const uint8_t *data = NULL;
             size_t size = 0U;
-            if (!mmap_readonly_file(cl.paths[i], REAL_FSR4_FULL_USED_SIZE, &data, &size)) {
+            if (!mmap_readonly_file(cl.paths[i], min_dll_bytes, &data, &size)) {
                 continue;
             }
             uint64_t h64 = compute_sha256_prefix64(data, size);
@@ -1675,11 +1685,11 @@ int fsr4_dll_auto_extract_to_cache(
             }
             const uint8_t *data = NULL;
             size_t size = 0U;
-            if (!mmap_readonly_file(cl.paths[i], REAL_FSR4_FULL_USED_SIZE, &data, &size)) {
+            if (!mmap_readonly_file(cl.paths[i], min_dll_bytes, &data, &size)) {
                 continue;
             }
             Fsr4ProviderKind prov = FSR4_PROV_NONE;
-            int err = extract_from_dll_view(data, size, target_preset, false, dst_path, &prov);
+            int err = extract_from_dll_view(data, size, target_preset, want_lite, dst_path, &prov);
             munmap((void *)(uintptr_t)data, size);
             if (err == 0) {
                 extracted_prov = prov;
@@ -1702,7 +1712,35 @@ int fsr4_dll_auto_extract_to_cache(
         return 0;
     }
 
-    g_neg_preset_mask |= preset_bit;
+    if (want_lite) {
+        g_neg_lite_preset_mask |= preset_bit;
+    } else {
+        g_neg_preset_mask |= preset_bit;
+    }
     pthread_mutex_unlock(&g_extract_lock);
     return (last_err != 0) ? last_err : -ENOENT;
+}
+
+int fsr4_dll_auto_extract_to_cache(
+    const char *cache_dir,
+    uint64_t model_hash,
+    bool has_preset,
+    uint32_t preset,
+    char *out_path,
+    size_t out_path_size)
+{
+    return fsr4_dll_auto_extract_common(
+        cache_dir, model_hash, has_preset, preset, false, out_path, out_path_size);
+}
+
+int fsr4_dll_auto_extract_lite_to_cache(
+    const char *cache_dir,
+    uint64_t model_hash,
+    bool has_preset,
+    uint32_t preset,
+    char *out_path,
+    size_t out_path_size)
+{
+    return fsr4_dll_auto_extract_common(
+        cache_dir, model_hash, has_preset, preset, true, out_path, out_path_size);
 }

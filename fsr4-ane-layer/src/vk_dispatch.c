@@ -3200,8 +3200,9 @@ static VKAPI_ATTR VkResult VKAPI_CALL layer_vkCreateComputePipelines(
 
         bool patched_ok = (meta_bda != 0ULL) &&
             (is_prepass
-                 ? fsr4_prepass_spirv_patch(src_words, src_word_count, meta_bda,
-                                            &patched_words, &patched_word_count, &stats)
+                 ? fsr4_prepass_spirv_patch_ex(src_words, src_word_count, meta_bda,
+                                               vk_hybrid_wants_lite_model(),
+                                               &patched_words, &patched_word_count, &stats)
                  : fsr4_postpass_spirv_patch(src_words, src_word_count, meta_bda,
                                              &patched_words, &patched_word_count, &stats));
         if (!patched_ok) {
