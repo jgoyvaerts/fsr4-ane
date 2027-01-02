@@ -23,6 +23,19 @@ int fsr4_dll_extract_file_to_fsr4w(
     const char *out_fsr4w_path);
 
 /*
+ * Parse a local AMD FSR 4.1.2+ PE32+ DLL containing `Fsr4LiteInt8UpscalerModel`
+ * (2-scale INT8 Lite, 16 layers / 25,008 FP16 cache elements) and atomically write
+ * a validated 16-layer `.fsr4w` (`FSR4W001`) cache file for `preset` (0..5) to
+ * `out_fsr4w_path`.
+ *
+ * Returns 0 on success or a negative errno value on failure.
+ */
+int fsr4_dll_extract_lite_file_to_fsr4w(
+    const char *dll_path,
+    uint32_t preset,
+    const char *out_fsr4w_path);
+
+/*
  * Auto-discover a loaded AMD FSR 4 DLL (via AURORA_FSR4_DLL, /proc/self/maps,
  * /proc/self/fd, or executable/game directories) and atomically populate the
  * matching `.fsr4w` cache file under `cache_dir`.

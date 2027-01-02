@@ -28,8 +28,14 @@
 #define FSR4W_TOTAL_F16_ELEMS       125040U
 #define FSR4W_PAYLOAD_BYTES         (FSR4W_TOTAL_F16_ELEMS * 2U)
 
+#define FSR4W_LITE_LAYER_COUNT      16U
+#define FSR4W_LITE_TOTAL_F16_ELEMS  25008U
+#define FSR4W_LITE_PAYLOAD_BYTES    (FSR4W_LITE_TOTAL_F16_ELEMS * 2U)
+
 #define REAL_FSR4_FULL_USED_SIZE    130976U
 #define REAL_FSR4_FULL_ALLOC_SIZE   131072U
+#define REAL_FSR4_LITE_USED_SIZE    27296U
+#define REAL_FSR4_LITE_ALLOC_SIZE   27392U
 #define REAL_FSR4_PRESET_COUNT      6U
 
 #define PE_MAX_SECTIONS             64U
@@ -42,6 +48,7 @@
 
 typedef enum Fsr4ProviderKind {
     FSR4_PROV_NONE = 0,
+    FSR4_PROV_INT8_LITE = 1,
     FSR4_PROV_INT8_RDNA2 = 2,
     FSR4_PROV_INT8 = 3,
     FSR4_PROV_FP8 = 4
@@ -131,6 +138,33 @@ static const Fsr4RealLayerSpec k_full_layers[38] = {
     { 129152U, 1U, 1U,  32U,  16U, 0U, 0U, 0U, 129664U, 7U, 10U, 7U, 11U },
     { 129792U, 1U, 1U,  16U,  32U, 0U, 0U, 0U, 130304U, 7U, 10U, 7U, 10U },
     { 130432U, 2U, 2U,   8U,  16U, 0U, 1U, 0U, 130944U, 7U, 11U, 7U, 11U },
+};
+
+/*
+ * Exact 15 quantized INT8 layers of FSR 4.1.2 INT8 Lite (2-scale U-Net)
+ * following FP16 stem (layer 0), matching REAL_FSR4_LITE_LAYERS and
+ * REAL_FSR4_LITE_INT8_EXPONENTS_{P04,P5} in tools/fsr4_extract.py.
+ */
+static const Fsr4RealLayerSpec k_lite_layers[15] = {
+    /* pass1: Scale 1 Enc b0 + Down 1->2 */
+    {   1152U, 3U, 3U,  16U,  16U, 0U, 0U, 0U,   3456U, 7U, 13U, 7U, 13U },
+    {   3584U, 1U, 1U,  32U,  16U, 0U, 0U, 0U,   4096U, 7U, 12U, 7U, 13U },
+    {   4224U, 1U, 1U,  16U,  32U, 0U, 0U, 0U,   4736U, 7U, 11U, 7U, 11U },
+    {   4864U, 2U, 2U,  32U,  16U, 0U, 0U, 0U,   6912U, 8U, 13U, 7U, 12U },
+    /* pass2: Scale 2 Bottleneck b0 */
+    {   7040U, 3U, 3U,  16U,  16U, 0U, 0U, 0U,   9344U, 7U, 13U, 7U, 13U },
+    {   9472U, 1U, 1U,  64U,  32U, 0U, 0U, 0U,  11520U, 7U, 12U, 7U, 12U },
+    {  11776U, 1U, 1U,  32U,  64U, 0U, 0U, 0U,  13824U, 7U, 11U, 7U, 11U },
+    /* pass3: Scale 2 Bottleneck b1 + Up 2->1 (+ Add(Skip1)) */
+    {  13952U, 3U, 3U,  16U,  16U, 0U, 0U, 0U,  16256U, 7U, 12U, 8U, 13U },
+    {  16384U, 1U, 1U,  64U,  32U, 0U, 0U, 0U,  18432U, 7U, 11U, 7U, 11U },
+    {  18688U, 1U, 1U,  32U,  64U, 0U, 0U, 0U,  20736U, 7U, 11U, 7U, 11U },
+    {  20864U, 2U, 2U,  16U,  32U, 1U, 0U, 0U,  22912U, 8U, 13U, 8U, 12U },
+    /* postpass: Scale 1 Dec b0 + Head */
+    {  23040U, 3U, 3U,  16U,  16U, 0U, 0U, 0U,  25344U, 7U, 12U, 7U, 11U },
+    {  25472U, 1U, 1U,  32U,  16U, 0U, 0U, 0U,  25984U, 7U, 11U, 7U, 11U },
+    {  26112U, 1U, 1U,  16U,  32U, 0U, 0U, 0U,  26624U, 7U, 10U, 7U, 10U },
+    {  26752U, 2U, 2U,   8U,  16U, 0U, 1U, 0U,  27264U, 6U, 10U, 7U, 10U },
 };
 
 /* -------------------------------------------------------------------------
@@ -452,13 +486,16 @@ static const PeSection *pe_section_for_rva(const PeView *pe, uint32_t rva) {
     return NULL;
 }
 
-static bool is_known_full_blob_size(uint32_t sz) {
+static bool is_known_blob_size_for_mode(uint32_t sz, bool want_lite) {
+    if (want_lite) {
+        return sz == REAL_FSR4_LITE_USED_SIZE || sz == REAL_FSR4_LITE_ALLOC_SIZE;
+    }
     return sz == REAL_FSR4_FULL_USED_SIZE || sz == REAL_FSR4_FULL_ALLOC_SIZE;
 }
 
-/* Verify whether [blob .. blob + sz) matches a real full 3-scale FSR 4.1 InitializerBuffer. */
-static Fsr4ProviderKind validate_full_fsr4_blob_signature(const uint8_t *blob, size_t sz) {
-    if (!blob || (sz != REAL_FSR4_FULL_USED_SIZE && sz != REAL_FSR4_FULL_ALLOC_SIZE)) {
+/* Verify whether [blob .. blob + sz) matches a real full or lite FSR 4.1 InitializerBuffer. */
+static Fsr4ProviderKind validate_fsr4_blob_signature(const uint8_t *blob, size_t sz, bool want_lite) {
+    if (!blob || !is_known_blob_size_for_mode((uint32_t)sz, want_lite)) {
         return FSR4_PROV_NONE;
     }
 
@@ -520,6 +557,9 @@ static Fsr4ProviderKind validate_full_fsr4_blob_signature(const uint8_t *blob, s
         }
     }
 
+    if (want_lite) {
+        return (max_i32 < 1000000LL) ? FSR4_PROV_INT8_LITE : FSR4_PROV_NONE;
+    }
     if (all_f32_finite && max_f32 > 1e-5f && max_f32 < 64.0f && max_i32 > 1000000LL) {
         return FSR4_PROV_FP8;
     }
@@ -533,6 +573,7 @@ static void scan_case_block(
     const PeView *pe,
     size_t start_off,
     size_t limit,
+    bool want_lite,
     bool *has_blob_off,
     size_t *blob_off,
     bool *has_blob_sz,
@@ -572,7 +613,7 @@ static void scan_case_block(
         /* mov reg, imm32 */
         if (p + 5U <= end_off && b0 >= 0xB8U && b0 <= 0xBFU) {
             uint32_t imm = read_u32_le(pe->data + p + 1U);
-            if (is_known_full_blob_size(imm)) {
+            if (is_known_blob_size_for_mode(imm, want_lite)) {
                 *has_blob_sz = true;
                 *blob_sz = imm;
                 p += 5U;
@@ -583,7 +624,7 @@ static void scan_case_block(
         if (p + 6U <= end_off && (b0 == 0x41U || b0 == 0x48U || b0 == 0x49U) &&
             pe->data[p + 1U] >= 0xB8U && pe->data[p + 1U] <= 0xBFU) {
             uint32_t imm = read_u32_le(pe->data + p + 2U);
-            if (is_known_full_blob_size(imm)) {
+            if (is_known_blob_size_for_mode(imm, want_lite)) {
                 *has_blob_sz = true;
                 *blob_sz = imm;
                 p += 6U;
@@ -612,7 +653,7 @@ static void scan_case_block(
                     }
                     if (imm_pos + 4U <= end_off) {
                         uint32_t imm = read_u32_le(pe->data + imm_pos);
-                        if (is_known_full_blob_size(imm)) {
+                        if (is_known_blob_size_for_mode(imm, want_lite)) {
                             *has_blob_sz = true;
                             *blob_sz = imm;
                             p = imm_pos + 4U;
@@ -645,16 +686,22 @@ static void scan_case_block(
     }
 }
 
-static bool extract_case_blob_ref(const PeView *pe, size_t case_off, size_t *out_off, uint32_t *out_sz) {
+static bool extract_case_blob_ref(
+    const PeView *pe,
+    size_t case_off,
+    bool want_lite,
+    size_t *out_off,
+    uint32_t *out_sz)
+{
     bool has_off = false, has_sz = false, has_jmp = false;
     size_t blob_off = 0U, jmp_off = 0U;
     uint32_t blob_sz = 0U;
 
-    scan_case_block(pe, case_off, 96U, &has_off, &blob_off, &has_sz, &blob_sz, &has_jmp, &jmp_off);
+    scan_case_block(pe, case_off, 96U, want_lite, &has_off, &blob_off, &has_sz, &blob_sz, &has_jmp, &jmp_off);
     if ((!has_off || !has_sz) && has_jmp) {
         bool dummy_jmp = false;
         size_t dummy_tgt = 0U;
-        scan_case_block(pe, jmp_off, 64U, &has_off, &blob_off, &has_sz, &blob_sz, &dummy_jmp, &dummy_tgt);
+        scan_case_block(pe, jmp_off, 64U, want_lite, &has_off, &blob_off, &has_sz, &blob_sz, &dummy_jmp, &dummy_tgt);
     }
 
     if (!has_off || !has_sz) {
@@ -663,7 +710,7 @@ static bool extract_case_blob_ref(const PeView *pe, size_t case_off, size_t *out
     if (blob_off > pe->size || (size_t)blob_sz > pe->size - blob_off) {
         return false;
     }
-    if (validate_full_fsr4_blob_signature(pe->data + blob_off, blob_sz) == FSR4_PROV_NONE) {
+    if (validate_fsr4_blob_signature(pe->data + blob_off, blob_sz, want_lite) == FSR4_PROV_NONE) {
         return false;
     }
     *out_off = blob_off;
@@ -675,6 +722,7 @@ static bool parse_preset_switch_at(
     const PeView *pe,
     size_t start_off,
     size_t max_scan,
+    bool want_lite,
     size_t out_off[REAL_FSR4_PRESET_COUNT],
     uint32_t out_sz[REAL_FSR4_PRESET_COUNT])
 {
@@ -716,7 +764,7 @@ static bool parse_preset_switch_at(
                 uint32_t c_rva = read_u32_le(pe->data + jt_off + (size_t)pi * 4U);
                 size_t c_off = 0U;
                 if (!pe_rva_to_offset(pe, c_rva, &c_off) ||
-                    !extract_case_blob_ref(pe, c_off, &out_off[pi], &out_sz[pi])) {
+                    !extract_case_blob_ref(pe, c_off, want_lite, &out_off[pi], &out_sz[pi])) {
                     ok = false;
                     break;
                 }
@@ -729,27 +777,36 @@ static bool parse_preset_switch_at(
     return false;
 }
 
-static bool discover_best_full_model(const PeView *pe, DiscoveredModel *out_best) {
+static bool discover_best_model(const PeView *pe, bool want_lite, DiscoveredModel *out_best) {
     memset(out_best, 0, sizeof(*out_best));
 
-    /* 1. MSVC x64 RTTI vtable discovery (Fsr4UpscalerModel > Fsr4Int8UpscalerModel > Fsr4Int8navi2UpscalerModel) */
+    /* 1. MSVC x64 RTTI vtable discovery */
     static const struct {
         Fsr4ProviderKind prov;
         const char      *rtti_name;
-    } k_rtti_models[3] = {
+    } k_rtti_full[3] = {
         { FSR4_PROV_FP8,        ".?AVFsr4UpscalerModel@@"          },
         { FSR4_PROV_INT8,       ".?AVFsr4Int8UpscalerModel@@"      },
         { FSR4_PROV_INT8_RDNA2, ".?AVFsr4Int8navi2UpscalerModel@@" },
     };
+    static const struct {
+        Fsr4ProviderKind prov;
+        const char      *rtti_name;
+    } k_rtti_lite[1] = {
+        { FSR4_PROV_INT8_LITE,  ".?AVFsr4LiteInt8UpscalerModel@@"  },
+    };
+    size_t rtti_count = want_lite ? 1U : 3U;
 
     if (pe->image_base != 0ULL) {
-        for (size_t mi = 0; mi < 3U; ++mi) {
-            if (k_rtti_models[mi].prov <= out_best->provider) {
+        for (size_t mi = 0; mi < rtti_count; ++mi) {
+            Fsr4ProviderKind cand_prov = want_lite ? k_rtti_lite[mi].prov : k_rtti_full[mi].prov;
+            const char *cand_name = want_lite ? k_rtti_lite[mi].rtti_name : k_rtti_full[mi].rtti_name;
+            if (cand_prov <= out_best->provider) {
                 continue;
             }
-            size_t needle_len = strlen(k_rtti_models[mi].rtti_name) + 1U;
+            size_t needle_len = strlen(cand_name) + 1U;
             const uint8_t *name_ptr = (const uint8_t *)memmem(
-                pe->data, pe->size, k_rtti_models[mi].rtti_name, needle_len);
+                pe->data, pe->size, cand_name, needle_len);
             if (!name_ptr) {
                 continue;
             }
@@ -839,8 +896,8 @@ static bool discover_best_full_model(const PeView *pe, DiscoveredModel *out_best
                             }
                             size_t po[REAL_FSR4_PRESET_COUNT];
                             uint32_t ps[REAL_FSR4_PRESET_COUNT];
-                            if (parse_preset_switch_at(pe, v1_off, 256U, po, ps)) {
-                                out_best->provider = k_rtti_models[mi].prov;
+                            if (parse_preset_switch_at(pe, v1_off, 256U, want_lite, po, ps)) {
+                                out_best->provider = cand_prov;
                                 memcpy(out_best->preset_off, po, sizeof(po));
                                 memcpy(out_best->preset_sz, ps, sizeof(ps));
                                 resolved = true;
@@ -852,7 +909,8 @@ static bool discover_best_full_model(const PeView *pe, DiscoveredModel *out_best
         }
     }
 
-    if (out_best->provider == FSR4_PROV_FP8) {
+    if ((want_lite && out_best->provider == FSR4_PROV_INT8_LITE) ||
+        (!want_lite && out_best->provider == FSR4_PROV_FP8)) {
         return true;
     }
 
@@ -882,15 +940,16 @@ static bool discover_best_full_model(const PeView *pe, DiscoveredModel *out_best
             if (pe->data[idx + 1U] >= 0xF8U && pe->data[idx + 2U] == 0x05U) {
                 size_t po[REAL_FSR4_PRESET_COUNT];
                 uint32_t ps[REAL_FSR4_PRESET_COUNT];
-                if (!parse_preset_switch_at(pe, idx, 16U, po, ps)) {
+                if (!parse_preset_switch_at(pe, idx, 16U, want_lite, po, ps)) {
                     continue;
                 }
-                Fsr4ProviderKind prov = validate_full_fsr4_blob_signature(pe->data + po[0], ps[0]);
+                Fsr4ProviderKind prov = validate_fsr4_blob_signature(pe->data + po[0], ps[0], want_lite);
                 if (prov > out_best->provider) {
                     out_best->provider = prov;
                     memcpy(out_best->preset_off, po, sizeof(po));
                     memcpy(out_best->preset_sz, ps, sizeof(ps));
-                    if (out_best->provider == FSR4_PROV_FP8) {
+                    if ((!want_lite && out_best->provider == FSR4_PROV_FP8) ||
+                        (want_lite && out_best->provider == FSR4_PROV_INT8_LITE)) {
                         return true;
                     }
                 }
@@ -902,7 +961,7 @@ static bool discover_best_full_model(const PeView *pe, DiscoveredModel *out_best
 }
 
 /* -------------------------------------------------------------------------
- * InitializerBuffer -> canonical 39-layer .fsr4w payload conversion
+ * InitializerBuffer -> canonical 39-layer (full) or 16-layer (lite) .fsr4w
  * ------------------------------------------------------------------------- */
 
 static bool pack_initializer_blob_to_fsr4w(
@@ -910,13 +969,18 @@ static bool pack_initializer_blob_to_fsr4w(
     size_t blob_sz,
     Fsr4ProviderKind prov,
     uint32_t preset,
+    bool is_lite,
     uint16_t *out_f16)
 {
-    if (!blob || blob_sz < REAL_FSR4_FULL_USED_SIZE || !out_f16) {
+    size_t min_sz = is_lite ? REAL_FSR4_LITE_USED_SIZE : REAL_FSR4_FULL_USED_SIZE;
+    if (!blob || blob_sz < min_sz || !out_f16) {
         return false;
     }
 
-    bool is_fp8 = (prov == FSR4_PROV_FP8);
+    bool is_fp8 = (!is_lite && prov == FSR4_PROV_FP8);
+    const Fsr4RealLayerSpec *layers = is_lite ? k_lite_layers : k_full_layers;
+    size_t num_layers = is_lite ? 15U : 38U;
+    size_t expected_elems = is_lite ? FSR4W_LITE_TOTAL_F16_ELEMS : FSR4W_TOTAL_F16_ELEMS;
     size_t cursor = 0U;
 
     /* Layer 0: stem (28 -> 16)
@@ -945,9 +1009,9 @@ static bool pack_initializer_blob_to_fsr4w(
         out_f16[cursor++] = f32_to_f16_rne(bf);
     }
 
-    /* Layers 1..38: quantized U-Net convolutions and biases */
-    for (size_t li = 0; li < 38U; ++li) {
-        const Fsr4RealLayerSpec *sp = &k_full_layers[li];
+    /* Quantized U-Net convolutions and biases */
+    for (size_t li = 0; li < num_layers; ++li) {
+        const Fsr4RealLayerSpec *sp = &layers[li];
         size_t n_w = (size_t)sp->kh * sp->kw * sp->cout * sp->cin_per_g;
         size_t n_b_bytes = (size_t)sp->cout * 4U;
         if ((size_t)sp->w_off > blob_sz || n_w > blob_sz - (size_t)sp->w_off ||
@@ -1041,7 +1105,7 @@ static bool pack_initializer_blob_to_fsr4w(
         }
     }
 
-    return cursor == FSR4W_TOTAL_F16_ELEMS;
+    return cursor == expected_elems;
 }
 
 /* -------------------------------------------------------------------------
@@ -1087,19 +1151,25 @@ static int mkdir_parent_of_file(const char *file_path) {
     return mkdir_p(dir);
 }
 
-static int write_fsr4w_atomic(const uint16_t *payload_f16, const char *dst_path) {
+static int write_fsr4w_atomic(
+    const uint16_t *payload_f16,
+    uint32_t layer_count,
+    uint32_t total_f16_elems,
+    const char *dst_path)
+{
     int err = mkdir_parent_of_file(dst_path);
     if (err != 0) {
         return err;
     }
 
+    size_t payload_bytes = (size_t)total_f16_elems * sizeof(uint16_t);
     Fsr4WeightsCacheHdr hdr;
     memset(&hdr, 0, sizeof(hdr));
     memcpy(hdr.magic, FSR4W_MAGIC_STR, 8U);
     hdr.version = FSR4W_VERSION;
-    hdr.layer_count = FSR4W_LAYER_COUNT;
-    hdr.total_f16_elems = FSR4W_TOTAL_F16_ELEMS;
-    hdr.fnv1a_32 = fnv1a_32(payload_f16, FSR4W_PAYLOAD_BYTES);
+    hdr.layer_count = layer_count;
+    hdr.total_f16_elems = total_f16_elems;
+    hdr.fnv1a_32 = fnv1a_32(payload_f16, payload_bytes);
 
     static uint32_t s_tmp_seq = 0U;
     uint32_t seq = ++s_tmp_seq;
@@ -1115,7 +1185,7 @@ static int write_fsr4w_atomic(const uint16_t *payload_f16, const char *dst_path)
         return -errno;
     }
     bool ok = (fwrite(&hdr, 1U, sizeof(hdr), fp) == sizeof(hdr)) &&
-              (fwrite(payload_f16, 1U, FSR4W_PAYLOAD_BYTES, fp) == FSR4W_PAYLOAD_BYTES) &&
+              (fwrite(payload_f16, 1U, payload_bytes, fp) == payload_bytes) &&
               (fflush(fp) == 0);
     if (fclose(fp) != 0) {
         ok = false;
@@ -1141,6 +1211,7 @@ static int extract_from_dll_view(
     const uint8_t *data,
     size_t size,
     uint32_t preset,
+    bool want_lite,
     const char *out_fsr4w_path,
     Fsr4ProviderKind *out_prov)
 {
@@ -1153,7 +1224,7 @@ static int extract_from_dll_view(
     }
 
     DiscoveredModel model;
-    if (!discover_best_full_model(&pe, &model)) {
+    if (!discover_best_model(&pe, want_lite, &model)) {
         return -ENOENT;
     }
 
@@ -1163,18 +1234,21 @@ static int extract_from_dll_view(
         return -EIO;
     }
 
-    uint16_t *payload = (uint16_t *)malloc(FSR4W_PAYLOAD_BYTES);
+    uint32_t layer_count = want_lite ? FSR4W_LITE_LAYER_COUNT : FSR4W_LAYER_COUNT;
+    uint32_t total_elems = want_lite ? FSR4W_LITE_TOTAL_F16_ELEMS : FSR4W_TOTAL_F16_ELEMS;
+    size_t payload_bytes = (size_t)total_elems * sizeof(uint16_t);
+    uint16_t *payload = (uint16_t *)malloc(payload_bytes);
     if (!payload) {
         return -ENOMEM;
     }
 
-    bool packed = pack_initializer_blob_to_fsr4w(data + off, sz, model.provider, preset, payload);
+    bool packed = pack_initializer_blob_to_fsr4w(data + off, sz, model.provider, preset, want_lite, payload);
     if (!packed) {
         free(payload);
         return -EINVAL;
     }
 
-    int err = write_fsr4w_atomic(payload, out_fsr4w_path);
+    int err = write_fsr4w_atomic(payload, layer_count, total_elems, out_fsr4w_path);
     free(payload);
     if (err == 0 && out_prov) {
         *out_prov = model.provider;
@@ -1182,7 +1256,7 @@ static int extract_from_dll_view(
     return err;
 }
 
-static bool mmap_readonly_file(const char *path, const uint8_t **out_data, size_t *out_size) {
+static bool mmap_readonly_file(const char *path, size_t min_bytes, const uint8_t **out_data, size_t *out_size) {
     *out_data = NULL;
     *out_size = 0U;
 
@@ -1192,7 +1266,7 @@ static bool mmap_readonly_file(const char *path, const uint8_t **out_data, size_
     }
     struct stat st;
     if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) ||
-        st.st_size < (off_t)REAL_FSR4_FULL_USED_SIZE ||
+        st.st_size < (off_t)min_bytes ||
         (uint64_t)st.st_size > MAX_DLL_FILE_BYTES) {
         close(fd);
         return false;
@@ -1220,11 +1294,32 @@ int fsr4_dll_extract_file_to_fsr4w(
 
     const uint8_t *data = NULL;
     size_t size = 0U;
-    if (!mmap_readonly_file(dll_path, &data, &size)) {
+    if (!mmap_readonly_file(dll_path, REAL_FSR4_FULL_USED_SIZE, &data, &size)) {
         return -ENOENT;
     }
 
-    int err = extract_from_dll_view(data, size, preset, out_fsr4w_path, NULL);
+    int err = extract_from_dll_view(data, size, preset, false, out_fsr4w_path, NULL);
+    munmap((void *)(uintptr_t)data, size);
+    return err;
+}
+
+int fsr4_dll_extract_lite_file_to_fsr4w(
+    const char *dll_path,
+    uint32_t preset,
+    const char *out_fsr4w_path)
+{
+    if (!dll_path || dll_path[0] == '\0' || !out_fsr4w_path || out_fsr4w_path[0] == '\0' ||
+        preset >= REAL_FSR4_PRESET_COUNT) {
+        return -EINVAL;
+    }
+
+    const uint8_t *data = NULL;
+    size_t size = 0U;
+    if (!mmap_readonly_file(dll_path, REAL_FSR4_LITE_USED_SIZE, &data, &size)) {
+        return -ENOENT;
+    }
+
+    int err = extract_from_dll_view(data, size, preset, true, out_fsr4w_path, NULL);
     munmap((void *)(uintptr_t)data, size);
     return err;
 }
@@ -1477,6 +1572,7 @@ static const char *provider_name(Fsr4ProviderKind prov) {
     case FSR4_PROV_FP8:        return "fp8";
     case FSR4_PROV_INT8:       return "int8";
     case FSR4_PROV_INT8_RDNA2: return "int8_rdna2";
+    case FSR4_PROV_INT8_LITE:  return "int8_lite";
     default:                   return "unknown";
     }
 }
@@ -1553,7 +1649,7 @@ int fsr4_dll_auto_extract_to_cache(
         for (uint32_t i = 0; i < cl.count; ++i) {
             const uint8_t *data = NULL;
             size_t size = 0U;
-            if (!mmap_readonly_file(cl.paths[i], &data, &size)) {
+            if (!mmap_readonly_file(cl.paths[i], REAL_FSR4_FULL_USED_SIZE, &data, &size)) {
                 continue;
             }
             uint64_t h64 = compute_sha256_prefix64(data, size);
@@ -1579,11 +1675,11 @@ int fsr4_dll_auto_extract_to_cache(
             }
             const uint8_t *data = NULL;
             size_t size = 0U;
-            if (!mmap_readonly_file(cl.paths[i], &data, &size)) {
+            if (!mmap_readonly_file(cl.paths[i], REAL_FSR4_FULL_USED_SIZE, &data, &size)) {
                 continue;
             }
             Fsr4ProviderKind prov = FSR4_PROV_NONE;
-            int err = extract_from_dll_view(data, size, target_preset, dst_path, &prov);
+            int err = extract_from_dll_view(data, size, target_preset, false, dst_path, &prov);
             munmap((void *)(uintptr_t)data, size);
             if (err == 0) {
                 extracted_prov = prov;

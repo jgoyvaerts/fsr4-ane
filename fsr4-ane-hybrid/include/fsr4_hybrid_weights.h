@@ -63,6 +63,8 @@ typedef enum fsr4_hybrid_layer_id {
     FSR4_HYBRID_LAYER_COUNT = 39
 } fsr4_hybrid_layer_id_t;
 
+#define FSR4_HYBRID_LITE_LAYER_COUNT 16u
+
 typedef enum fsr4_hybrid_gpu_slice_id {
     FSR4_GPU_SLICE_STEM = 0,
     FSR4_GPU_SLICE_E1_B0,
@@ -98,6 +100,7 @@ typedef struct fsr4_hybrid_weights {
     size_t blob_bytes;
     fsr4_hybrid_layer_slice_t layers[FSR4_HYBRID_LAYER_COUNT];
     bool from_real_weights;
+    bool is_lite;
 } fsr4_hybrid_weights_t;
 
 typedef struct fsr4_hybrid_gpu_slice {
@@ -110,6 +113,7 @@ typedef struct fsr4_hybrid_gpu_weights {
     size_t blob_bytes;
     fsr4_hybrid_gpu_slice_t slices[FSR4_HYBRID_GPU_SLICE_COUNT];
     bool is_cmat;
+    bool is_lite;
 } fsr4_hybrid_gpu_weights_t;
 
 /* Flat binary cache file magic ("FSR4W001") and version */
@@ -130,7 +134,10 @@ bool fsr4_hybrid_load_weights_dir(const char *model_dir, fsr4_hybrid_weights_t *
 /* Populate deterministic synthetic FP16 weights for unit/benchmark self-tests. */
 bool fsr4_hybrid_weights_init_synthetic(uint32_t ssbo_align, fsr4_hybrid_weights_t *out);
 
-/* Write canonical 39-layer weights into a compact flat .fsr4w cache file. */
+/* Populate deterministic synthetic 2-scale FSR 4.1.2 INT8 Lite (16-layer) FP16 weights. */
+bool fsr4_hybrid_weights_init_synthetic_lite(uint32_t ssbo_align, fsr4_hybrid_weights_t *out);
+
+/* Write canonical 39-layer (full) or 16-layer (lite) weights into a compact flat .fsr4w cache file. */
 bool fsr4_hybrid_save_weights_cache(const fsr4_hybrid_weights_t *fw, const char *fsr4w_path);
 
 /* Release memory owned by fsr4_hybrid_weights_t. */

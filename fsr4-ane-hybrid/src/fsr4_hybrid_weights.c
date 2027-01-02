@@ -384,9 +384,36 @@ static bool fsr4_alloc_canonical_blob(uint32_t ssbo_align, fsr4_hybrid_weights_t
     return true;
 }
 
-static uint32_t fsr4_canonical_total_f16(void)
+/* Canonical 16-layer order for 2-scale FSR 4.1.2 INT8 Lite (.fsr4w / graph/). */
+static const fsr4_hybrid_layer_id_t k_lite_layer_ids[FSR4_HYBRID_LITE_LAYER_COUNT] = {
+    FSR4_LAYER_STEM,
+    FSR4_LAYER_E1_B0_C3,
+    FSR4_LAYER_E1_B0_EXP,
+    FSR4_LAYER_E1_B0_CON,
+    FSR4_LAYER_DOWN12,
+    FSR4_LAYER_E2_B0_PC,
+    FSR4_LAYER_E2_B0_EXP,
+    FSR4_LAYER_E2_B0_CON,
+    FSR4_LAYER_E2_B1_PC,
+    FSR4_LAYER_E2_B1_EXP,
+    FSR4_LAYER_E2_B1_CON,
+    FSR4_LAYER_UP21,
+    FSR4_LAYER_D1_B0_C3,
+    FSR4_LAYER_D1_B0_EXP,
+    FSR4_LAYER_D1_B0_CON,
+    FSR4_LAYER_HEAD,
+};
+
+static uint32_t fsr4_canonical_total_f16(bool is_lite)
 {
     uint32_t total = 0u;
+    if (is_lite) {
+        for (uint32_t i = 0u; i < FSR4_HYBRID_LITE_LAYER_COUNT; ++i) {
+            int lid = (int)k_lite_layer_ids[i];
+            total += k_layer_specs[lid].w_elems + k_layer_specs[lid].b_elems;
+        }
+        return total;
+    }
     for (int i = 0; i < FSR4_HYBRID_LAYER_COUNT; ++i) {
         total += k_layer_specs[i].w_elems + k_layer_specs[i].b_elems;
     }
@@ -407,13 +434,25 @@ static bool fsr4_load_weights_cache_file(const char *path, fsr4_hybrid_weights_t
 
     fsr4_weights_cache_hdr_t hdr;
     memcpy(&hdr, raw, sizeof(hdr));
-    uint32_t exp_elems = fsr4_canonical_total_f16();
-    size_t exp_payload = (size_t)exp_elems * sizeof(uint16_t);
     if (memcmp(hdr.magic, FSR4_WEIGHTS_CACHE_MAGIC, 8u) != 0 ||
-        hdr.version != FSR4_WEIGHTS_CACHE_VERSION ||
-        hdr.layer_count != (uint32_t)FSR4_HYBRID_LAYER_COUNT ||
-        hdr.total_f16_elems != exp_elems ||
-        fsz != sizeof(hdr) + exp_payload) {
+        hdr.version != FSR4_WEIGHTS_CACHE_VERSION) {
+        free(raw);
+        return false;
+    }
+
+    bool is_lite = false;
+    if (hdr.layer_count == (uint32_t)FSR4_HYBRID_LAYER_COUNT) {
+        is_lite = false;
+    } else if (hdr.layer_count == (uint32_t)FSR4_HYBRID_LITE_LAYER_COUNT) {
+        is_lite = true;
+    } else {
+        free(raw);
+        return false;
+    }
+
+    uint32_t exp_elems = fsr4_canonical_total_f16(is_lite);
+    size_t exp_payload = (size_t)exp_elems * sizeof(uint16_t);
+    if (hdr.total_f16_elems != exp_elems || fsz != sizeof(hdr) + exp_payload) {
         free(raw);
         return false;
     }
@@ -430,13 +469,24 @@ static bool fsr4_load_weights_cache_file(const char *path, fsr4_hybrid_weights_t
     }
 
     size_t pos = 0u;
-    for (int i = 0; i < FSR4_HYBRID_LAYER_COUNT; ++i) {
-        memcpy(out->blob + out->layers[i].w_off, payload + pos, out->layers[i].w_bytes);
-        pos += out->layers[i].w_bytes;
-        memcpy(out->blob + out->layers[i].b_off, payload + pos, out->layers[i].b_bytes);
-        pos += out->layers[i].b_bytes;
+    if (is_lite) {
+        for (uint32_t i = 0u; i < FSR4_HYBRID_LITE_LAYER_COUNT; ++i) {
+            int lid = (int)k_lite_layer_ids[i];
+            memcpy(out->blob + out->layers[lid].w_off, payload + pos, out->layers[lid].w_bytes);
+            pos += out->layers[lid].w_bytes;
+            memcpy(out->blob + out->layers[lid].b_off, payload + pos, out->layers[lid].b_bytes);
+            pos += out->layers[lid].b_bytes;
+        }
+    } else {
+        for (int i = 0; i < FSR4_HYBRID_LAYER_COUNT; ++i) {
+            memcpy(out->blob + out->layers[i].w_off, payload + pos, out->layers[i].w_bytes);
+            pos += out->layers[i].w_bytes;
+            memcpy(out->blob + out->layers[i].b_off, payload + pos, out->layers[i].b_bytes);
+            pos += out->layers[i].b_bytes;
+        }
     }
     out->from_real_weights = true;
+    out->is_lite = is_lite;
     free(raw);
     return true;
 }
@@ -446,7 +496,8 @@ bool fsr4_hybrid_save_weights_cache(const fsr4_hybrid_weights_t *fw, const char 
     if (!fw || !fw->blob || !fsr4w_path || fsr4w_path[0] == '\0') {
         return false;
     }
-    uint32_t total_elems = fsr4_canonical_total_f16();
+    bool is_lite = fw->is_lite;
+    uint32_t total_elems = fsr4_canonical_total_f16(is_lite);
     size_t payload_bytes = (size_t)total_elems * sizeof(uint16_t);
     uint8_t *payload = (uint8_t *)malloc(payload_bytes);
     if (!payload) {
@@ -454,18 +505,28 @@ bool fsr4_hybrid_save_weights_cache(const fsr4_hybrid_weights_t *fw, const char 
     }
 
     size_t pos = 0u;
-    for (int i = 0; i < FSR4_HYBRID_LAYER_COUNT; ++i) {
-        memcpy(payload + pos, fw->blob + fw->layers[i].w_off, fw->layers[i].w_bytes);
-        pos += fw->layers[i].w_bytes;
-        memcpy(payload + pos, fw->blob + fw->layers[i].b_off, fw->layers[i].b_bytes);
-        pos += fw->layers[i].b_bytes;
+    if (is_lite) {
+        for (uint32_t i = 0u; i < FSR4_HYBRID_LITE_LAYER_COUNT; ++i) {
+            int lid = (int)k_lite_layer_ids[i];
+            memcpy(payload + pos, fw->blob + fw->layers[lid].w_off, fw->layers[lid].w_bytes);
+            pos += fw->layers[lid].w_bytes;
+            memcpy(payload + pos, fw->blob + fw->layers[lid].b_off, fw->layers[lid].b_bytes);
+            pos += fw->layers[lid].b_bytes;
+        }
+    } else {
+        for (int i = 0; i < FSR4_HYBRID_LAYER_COUNT; ++i) {
+            memcpy(payload + pos, fw->blob + fw->layers[i].w_off, fw->layers[i].w_bytes);
+            pos += fw->layers[i].w_bytes;
+            memcpy(payload + pos, fw->blob + fw->layers[i].b_off, fw->layers[i].b_bytes);
+            pos += fw->layers[i].b_bytes;
+        }
     }
 
     fsr4_weights_cache_hdr_t hdr;
     memset(&hdr, 0, sizeof(hdr));
     memcpy(hdr.magic, FSR4_WEIGHTS_CACHE_MAGIC, 8u);
     hdr.version = FSR4_WEIGHTS_CACHE_VERSION;
-    hdr.layer_count = (uint32_t)FSR4_HYBRID_LAYER_COUNT;
+    hdr.layer_count = is_lite ? (uint32_t)FSR4_HYBRID_LITE_LAYER_COUNT : (uint32_t)FSR4_HYBRID_LAYER_COUNT;
     hdr.total_f16_elems = total_elems;
     hdr.fnv1a_32 = fsr4_w_fnv1a_32(payload, payload_bytes);
 
@@ -651,14 +712,67 @@ bool fsr4_hybrid_load_weights_dir(const char *model_dir, fsr4_hybrid_weights_t *
         return false;
     }
 
-    for (int lid = 0; lid < FSR4_HYBRID_LAYER_COUNT; ++lid) {
-        if (!fsr4_load_single_layer_from_dir(bin_dir, lid, out)) {
-            fsr4_hybrid_weights_free(out);
-            return false;
+    /* Detect 2-scale Lite graph directory (no Scale-3 down23_weights.bin) */
+    char probe_full[1536];
+    snprintf(probe_full, sizeof(probe_full), "%s/down23_weights.bin", bin_dir);
+    bool is_lite = !fsr4_is_reg_file(probe_full);
+
+    if (is_lite) {
+        for (uint32_t i = 0u; i < FSR4_HYBRID_LITE_LAYER_COUNT; ++i) {
+            if (!fsr4_load_single_layer_from_dir(bin_dir, (int)k_lite_layer_ids[i], out)) {
+                fsr4_hybrid_weights_free(out);
+                return false;
+            }
+        }
+    } else {
+        for (int lid = 0; lid < FSR4_HYBRID_LAYER_COUNT; ++lid) {
+            if (!fsr4_load_single_layer_from_dir(bin_dir, lid, out)) {
+                fsr4_hybrid_weights_free(out);
+                return false;
+            }
         }
     }
 
     out->from_real_weights = true;
+    out->is_lite = is_lite;
+    return true;
+}
+
+bool fsr4_hybrid_weights_init_synthetic_lite(uint32_t ssbo_align, fsr4_hybrid_weights_t *out)
+{
+    if (!out) {
+        return false;
+    }
+    if (!fsr4_alloc_canonical_blob(ssbo_align, out)) {
+        return false;
+    }
+
+    uint64_t rng = 0x465352344C495445ULL;
+    for (uint32_t idx = 0u; idx < FSR4_HYBRID_LITE_LAYER_COUNT; ++idx) {
+        int i = (int)k_lite_layer_ids[idx];
+        float gain = k_layer_specs[i].is_res_con ? 0.28f : 0.45f;
+        float scale = gain / sqrtf((float)k_layer_specs[i].fan_in);
+        uint16_t *w = (uint16_t *)(out->blob + out->layers[i].w_off);
+        uint16_t *b = (uint16_t *)(out->blob + out->layers[i].b_off);
+
+        for (uint32_t e = 0u; e < k_layer_specs[i].w_elems; ++e) {
+            w[e] = fsr4_w_f32_to_f16(fsr4_w_rng_uniform(&rng, -scale, scale));
+        }
+        for (uint32_t e = 0u; e < k_layer_specs[i].b_elems; ++e) {
+            b[e] = fsr4_w_f32_to_f16(fsr4_w_rng_uniform(&rng, -0.04f, 0.04f));
+        }
+        if (k_layer_specs[i].is_up) {
+            for (uint32_t c = 0u; c < k_layer_specs[i].b_elems / 4u; ++c) {
+                uint16_t v = b[c * 4u];
+                b[c * 4u + 1u] = v;
+                b[c * 4u + 2u] = v;
+                b[c * 4u + 3u] = v;
+            }
+        }
+    }
+
+    out->from_real_weights = false;
+    out->is_lite = true;
     return true;
 }
 
@@ -1280,6 +1394,7 @@ bool fsr4_hybrid_pack_gpu_weights(
         return false;
     }
     out->is_cmat = use_cmat;
+    out->is_lite = fw->is_lite;
 
     size_t cursor = 0u;
 
@@ -1365,8 +1480,14 @@ bool fsr4_hybrid_pack_gpu_weights(
                              fw, FSR4_LAYER_UP21, 32u, 32u, 16u);
         pack_s1_block_cmat_weights(gw_alloc_slice(out, FSR4_GPU_SLICE_D1_B0, &cursor, align, 704u),
                                    fw, FSR4_LAYER_D1_B0_C3, FSR4_LAYER_D1_B0_EXP, FSR4_LAYER_D1_B0_CON);
-        pack_s1_block_head_cmat_weights(gw_alloc_slice(out, FSR4_GPU_SLICE_D1_B1_HEAD, &cursor, align, 800u),
-                                        fw, FSR4_LAYER_D1_B1_C3, FSR4_LAYER_D1_B1_EXP, FSR4_LAYER_D1_B1_CON);
+        /* For 2-scale Lite, D1_B1_HEAD packs dec1.b0 + head so existing Wave-4 head shader runs directly */
+        if (fw->is_lite) {
+            pack_s1_block_head_cmat_weights(gw_alloc_slice(out, FSR4_GPU_SLICE_D1_B1_HEAD, &cursor, align, 800u),
+                                            fw, FSR4_LAYER_D1_B0_C3, FSR4_LAYER_D1_B0_EXP, FSR4_LAYER_D1_B0_CON);
+        } else {
+            pack_s1_block_head_cmat_weights(gw_alloc_slice(out, FSR4_GPU_SLICE_D1_B1_HEAD, &cursor, align, 800u),
+                                            fw, FSR4_LAYER_D1_B1_C3, FSR4_LAYER_D1_B1_EXP, FSR4_LAYER_D1_B1_CON);
+        }
         /* Optional 16->16 Up2x2 slice for quarter-res 16ch ANE hybrid-scale1 (64 + 128 = 192 uvec4) */
         pack_up_cmat_weights(gw_alloc_slice(out, FSR4_GPU_SLICE_UP16_ANE, &cursor, align, 192u),
                              fw, FSR4_LAYER_UP21, 16u, 32u, 16u);
@@ -1375,8 +1496,13 @@ bool fsr4_hybrid_pack_gpu_weights(
                         fw, FSR4_LAYER_UP21, 32u, 16u);
         pack_s1_block_weights(gw_alloc_slice(out, FSR4_GPU_SLICE_D1_B0, &cursor, align, 424u),
                               fw, FSR4_LAYER_D1_B0_C3, FSR4_LAYER_D1_B0_EXP, FSR4_LAYER_D1_B0_CON);
-        pack_s1_block_head_weights(gw_alloc_slice(out, FSR4_GPU_SLICE_D1_B1_HEAD, &cursor, align, 492u),
-                                   fw, FSR4_LAYER_D1_B1_C3, FSR4_LAYER_D1_B1_EXP, FSR4_LAYER_D1_B1_CON);
+        if (fw->is_lite) {
+            pack_s1_block_head_weights(gw_alloc_slice(out, FSR4_GPU_SLICE_D1_B1_HEAD, &cursor, align, 492u),
+                                       fw, FSR4_LAYER_D1_B0_C3, FSR4_LAYER_D1_B0_EXP, FSR4_LAYER_D1_B0_CON);
+        } else {
+            pack_s1_block_head_weights(gw_alloc_slice(out, FSR4_GPU_SLICE_D1_B1_HEAD, &cursor, align, 492u),
+                                       fw, FSR4_LAYER_D1_B1_C3, FSR4_LAYER_D1_B1_EXP, FSR4_LAYER_D1_B1_CON);
+        }
 
         /* Optional 16->16 Up2x2 slice for quarter-res 16ch ANE hybrid-scale1 (8 + 128 = 136 uvec4) */
         p = gw_alloc_slice(out, FSR4_GPU_SLICE_UP16_ANE, &cursor, align, 136u);

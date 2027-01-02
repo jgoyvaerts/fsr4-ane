@@ -691,6 +691,94 @@ static void test_weights_and_packing(void)
     fsr4_hybrid_weights_free(&syn);
 }
 
+static void test_lite_weights_and_packing(void)
+{
+    fsr4_hybrid_weights_t lite_syn;
+    CHECK(fsr4_hybrid_weights_init_synthetic_lite(256u, &lite_syn));
+    CHECK(lite_syn.blob != NULL && lite_syn.blob_bytes > 0u);
+    CHECK(!lite_syn.from_real_weights);
+    CHECK(lite_syn.is_lite);
+
+    /* Save and reload 16-layer Lite .fsr4w cache file (32B hdr + 25,008*2B = 50,048B) */
+    const char *lite_cache = "build/test_roundtrip_lite.fsr4w";
+    CHECK(fsr4_hybrid_save_weights_cache(&lite_syn, lite_cache));
+
+    fsr4_hybrid_weights_t lite_reloaded;
+    CHECK(fsr4_hybrid_load_weights_dir(lite_cache, &lite_reloaded));
+    CHECK(lite_reloaded.from_real_weights);
+    CHECK(lite_reloaded.is_lite);
+
+    const fsr4_hybrid_layer_id_t active_layers[FSR4_HYBRID_LITE_LAYER_COUNT] = {
+        FSR4_LAYER_STEM,
+        FSR4_LAYER_E1_B0_C3, FSR4_LAYER_E1_B0_EXP, FSR4_LAYER_E1_B0_CON,
+        FSR4_LAYER_DOWN12,
+        FSR4_LAYER_E2_B0_PC, FSR4_LAYER_E2_B0_EXP, FSR4_LAYER_E2_B0_CON,
+        FSR4_LAYER_E2_B1_PC, FSR4_LAYER_E2_B1_EXP, FSR4_LAYER_E2_B1_CON,
+        FSR4_LAYER_UP21,
+        FSR4_LAYER_D1_B0_C3, FSR4_LAYER_D1_B0_EXP, FSR4_LAYER_D1_B0_CON,
+        FSR4_LAYER_HEAD,
+    };
+    for (uint32_t i = 0u; i < FSR4_HYBRID_LITE_LAYER_COUNT; ++i) {
+        fsr4_hybrid_layer_id_t lid = active_layers[i];
+        CHECK(memcmp(fsr4_hybrid_layer_w(&lite_reloaded, lid),
+                     fsr4_hybrid_layer_w(&lite_syn, lid),
+                     lite_syn.layers[lid].w_bytes) == 0);
+        CHECK(memcmp(fsr4_hybrid_layer_b(&lite_reloaded, lid),
+                     fsr4_hybrid_layer_b(&lite_syn, lid),
+                     lite_syn.layers[lid].b_bytes) == 0);
+    }
+    remove(lite_cache);
+
+    /* Pack GPU cmat and scalar slices: D1_B1_HEAD must carry dec1.b0 + head directly */
+    fsr4_hybrid_gpu_weights_t gw_cmat, gw_scalar;
+    CHECK(fsr4_hybrid_pack_gpu_weights(&lite_reloaded, 256u, true, &gw_cmat));
+    CHECK(gw_cmat.is_cmat && gw_cmat.is_lite);
+    CHECK(gw_cmat.slices[FSR4_GPU_SLICE_D1_B0].bytes == 704u * 16u);
+    CHECK(gw_cmat.slices[FSR4_GPU_SLICE_D1_B1_HEAD].bytes == 800u * 16u);
+    CHECK(memcmp(gw_cmat.blob + gw_cmat.slices[FSR4_GPU_SLICE_D1_B1_HEAD].off,
+                 gw_cmat.blob + gw_cmat.slices[FSR4_GPU_SLICE_D1_B0].off,
+                 704u * 16u) == 0);
+
+    CHECK(fsr4_hybrid_pack_gpu_weights(&lite_reloaded, 256u, false, &gw_scalar));
+    CHECK(!gw_scalar.is_cmat && gw_scalar.is_lite);
+    CHECK(memcmp(gw_scalar.blob + gw_scalar.slices[FSR4_GPU_SLICE_D1_B1_HEAD].off,
+                 gw_scalar.blob + gw_scalar.slices[FSR4_GPU_SLICE_D1_B0].off,
+                 424u * 16u) == 0);
+
+    fsr4_hybrid_gpu_weights_free(&gw_cmat);
+    fsr4_hybrid_gpu_weights_free(&gw_scalar);
+
+    /* Optional real extracted Lite graph/ dir verification via env var */
+    const char *real_lite_dir = getenv("FSR4_TEST_REAL_LITE_WEIGHTS_DIR");
+    if (real_lite_dir && real_lite_dir[0] != '\0') {
+        fsr4_hybrid_weights_t real_lite;
+        CHECK(fsr4_hybrid_load_weights_dir(real_lite_dir, &real_lite));
+        CHECK(real_lite.from_real_weights && real_lite.is_lite);
+        for (uint32_t i = 0u; i < FSR4_HYBRID_LITE_LAYER_COUNT; ++i) {
+            fsr4_hybrid_layer_id_t lid = active_layers[i];
+            const uint16_t *w = fsr4_hybrid_layer_w(&real_lite, lid);
+            const uint16_t *b = fsr4_hybrid_layer_b(&real_lite, lid);
+            uint32_t nonzero = 0u;
+            for (uint32_t k = 0u; k < real_lite.layers[lid].w_elems; ++k) {
+                CHECK(((w[k] >> 10u) & 0x1Fu) != 0x1Fu);
+                if ((w[k] & 0x7FFFu) != 0u) nonzero++;
+            }
+            for (uint32_t k = 0u; k < real_lite.layers[lid].b_elems; ++k) {
+                CHECK(((b[k] >> 10u) & 0x1Fu) != 0x1Fu);
+            }
+            CHECK(nonzero > 0u);
+        }
+        fsr4_hybrid_gpu_weights_t real_gw;
+        CHECK(fsr4_hybrid_pack_gpu_weights(&real_lite, 256u, true, &real_gw));
+        CHECK(real_gw.is_cmat && real_gw.is_lite);
+        fsr4_hybrid_gpu_weights_free(&real_gw);
+        fsr4_hybrid_weights_free(&real_lite);
+    }
+
+    fsr4_hybrid_weights_free(&lite_reloaded);
+    fsr4_hybrid_weights_free(&lite_syn);
+}
+
 int main(void)
 {
     test_stride_and_layouts();
@@ -699,6 +787,7 @@ int main(void)
     test_auto_policy_table();
     test_embedded_shaders_and_dispatches();
     test_weights_and_packing();
+    test_lite_weights_and_packing();
 
     if (g_failures == 0) {
         printf("PASS: all %d checks succeeded (0 failures)\n", g_checks);

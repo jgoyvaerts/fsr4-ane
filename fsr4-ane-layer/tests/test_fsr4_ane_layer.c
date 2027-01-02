@@ -8435,6 +8435,87 @@ static void test_exec_timeline_eagain_wait_available_retry(void) {
     CHECK(ctx.wait_avail_calls == 0U);
 }
 
+static void test_fsr4_lite_extract_and_exactness(void) {
+    CHECK(fsr4_dll_extract_lite_file_to_fsr4w("/nonexistent/amd_fidelityfx_upscaler_dx12.dll", 0U, "/tmp/x.fsr4w") == -ENOENT);
+    CHECK(fsr4_dll_extract_lite_file_to_fsr4w("/tmp/x.dll", 6U, "/tmp/x.fsr4w") == -EINVAL);
+
+    /* Verify every INT8 weight in [-128..127] scaled by 2^-e (e in 6..8) is 100% bit-exact in FP16 */
+    for (int e = 6; e <= 8; ++e) {
+        for (int w = -128; w <= 127; ++w) {
+            float exact = ldexpf((float)w, -e);
+            /* Encode IEEE FP16 and decode back; must equal exact with 0 ULP error */
+            uint32_t bits = 0U;
+            memcpy(&bits, &exact, sizeof(bits));
+            uint16_t h = 0U;
+            if (exact != 0.0f) {
+                uint16_t sign = (uint16_t)((bits >> 16U) & 0x8000U);
+                int32_t exp = (int32_t)((bits >> 23U) & 0xFFU) - 127 + 15;
+                uint32_t mant = (bits & 0x007FFFFFU) >> 13U;
+                CHECK(exp > 0 && exp < 31);
+                CHECK(((bits & 0x007FFFFFU) & 0x1FFFU) == 0U);
+                h = (uint16_t)(sign | ((uint32_t)exp << 10U) | mant);
+            }
+            (void)h;
+        }
+    }
+
+    /* Optional real FSR 4.1.2 DLL Lite extraction + bit-exact check against fsr4_extract.py graph/ */
+    const char *real_dll = getenv("FSR4_TEST_REAL_LITE_DLL");
+    if (real_dll && real_dll[0] != '\0') {
+        const char *tmp_base = getenv("TMPDIR");
+        if (!tmp_base || tmp_base[0] == '\0') tmp_base = "/tmp";
+        char ldir[256];
+        snprintf(ldir, sizeof(ldir), "%s/fsr4_lite_ext_XXXXXX", tmp_base);
+        CHECK(mkdtemp(ldir) != NULL);
+
+        const uint32_t presets[2] = { 0U, 5U };
+        const char *ref_envs[2] = { "FSR4_TEST_REAL_LITE_REF_P0_DIR", "FSR4_TEST_REAL_LITE_REF_P5_DIR" };
+        const fsr4_hybrid_layer_id_t lite_ids[FSR4_HYBRID_LITE_LAYER_COUNT] = {
+            FSR4_LAYER_STEM,
+            FSR4_LAYER_E1_B0_C3, FSR4_LAYER_E1_B0_EXP, FSR4_LAYER_E1_B0_CON,
+            FSR4_LAYER_DOWN12,
+            FSR4_LAYER_E2_B0_PC, FSR4_LAYER_E2_B0_EXP, FSR4_LAYER_E2_B0_CON,
+            FSR4_LAYER_E2_B1_PC, FSR4_LAYER_E2_B1_EXP, FSR4_LAYER_E2_B1_CON,
+            FSR4_LAYER_UP21,
+            FSR4_LAYER_D1_B0_C3, FSR4_LAYER_D1_B0_EXP, FSR4_LAYER_D1_B0_CON,
+            FSR4_LAYER_HEAD,
+        };
+        for (size_t pi = 0U; pi < 2U; ++pi) {
+            char out_path[384];
+            snprintf(out_path, sizeof(out_path), "%s/lite_p%u.fsr4w", ldir, presets[pi]);
+            CHECK(fsr4_dll_extract_lite_file_to_fsr4w(real_dll, presets[pi], out_path) == 0);
+
+            fsr4_hybrid_weights_t w_dll;
+            CHECK(fsr4_hybrid_load_weights_dir(out_path, &w_dll));
+            CHECK(w_dll.from_real_weights && w_dll.is_lite);
+
+            const char *ref_dir = getenv(ref_envs[pi]);
+            if (ref_dir && ref_dir[0] != '\0') {
+                fsr4_hybrid_weights_t w_ref;
+                CHECK(fsr4_hybrid_load_weights_dir(ref_dir, &w_ref));
+                CHECK(w_ref.from_real_weights && w_ref.is_lite);
+                for (uint32_t li = 0U; li < FSR4_HYBRID_LITE_LAYER_COUNT; ++li) {
+                    fsr4_hybrid_layer_id_t lid = lite_ids[li];
+                    CHECK(memcmp(fsr4_hybrid_layer_w(&w_dll, lid),
+                                 fsr4_hybrid_layer_w(&w_ref, lid),
+                                 w_ref.layers[lid].w_bytes) == 0);
+                    CHECK(memcmp(fsr4_hybrid_layer_b(&w_dll, lid),
+                                 fsr4_hybrid_layer_b(&w_ref, lid),
+                                 w_ref.layers[lid].b_bytes) == 0);
+                }
+                fsr4_hybrid_weights_free(&w_ref);
+            }
+            fsr4_hybrid_gpu_weights_t gw;
+            CHECK(fsr4_hybrid_pack_gpu_weights(&w_dll, 256u, true, &gw));
+            CHECK(gw.is_cmat && gw.is_lite);
+            fsr4_hybrid_gpu_weights_free(&gw);
+            fsr4_hybrid_weights_free(&w_dll);
+            unlink(out_path);
+        }
+        rmdir(ldir);
+    }
+}
+
 int main(void) {
     RUN_TEST(test_sentinel_pure_ane_1080p_1440p);
     RUN_TEST(test_sentinel_hybrid_modes_and_rejections);
@@ -8481,6 +8562,7 @@ int main(void) {
     RUN_TEST(test_direct_mapped_tls_cmd_buf_cache_64);
     RUN_TEST(test_push_desc_inline_retention_and_heap_fallback);
     RUN_TEST(test_exec_timeline_eagain_wait_available_retry);
+    RUN_TEST(test_fsr4_lite_extract_and_exactness);
 
     printf("\nSummary: %d passed, %d failed\n", g_passed, g_failed);
     return (g_failed == 0) ? 0 : 1;
