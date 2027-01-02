@@ -8547,7 +8547,8 @@ static void test_fsr4_lite_extract_and_exactness(void) {
 }
 
 static void test_int8_lite_runtime_wiring_and_fallback(void) {
-    /* 1. Default full 4.1.0 vs opt-in AURORA_FSR4_ANE_MODEL=lite parsing */
+    /* 1. Default full 4.1.0 vs opt-in FSR4_ANE_MODEL / AURORA_FSR4_ANE_MODEL=lite parsing */
+    unsetenv("FSR4_ANE_MODEL");
     unsetenv("AURORA_FSR4_ANE_MODEL");
     CHECK(!vk_hybrid_wants_lite_model());
     setenv("AURORA_FSR4_ANE_MODEL", "full", 1);
@@ -8556,6 +8557,24 @@ static void test_int8_lite_runtime_wiring_and_fallback(void) {
     CHECK(vk_hybrid_wants_lite_model());
     setenv("AURORA_FSR4_ANE_MODEL", "INT8_LITE", 1);
     CHECK(vk_hybrid_wants_lite_model());
+    /* FSR4_ANE_MODEL (cache-UUID-safe alias) takes precedence over AURORA_FSR4_ANE_MODEL */
+    setenv("FSR4_ANE_MODEL", "full", 1);
+    CHECK(!vk_hybrid_wants_lite_model());
+    unsetenv("AURORA_FSR4_ANE_MODEL");
+    setenv("FSR4_ANE_MODEL", "lite", 1);
+    CHECK(vk_hybrid_wants_lite_model());
+    setenv("FSR4_ANE_MODEL", "INT8_LITE", 1);
+    CHECK(vk_hybrid_wants_lite_model());
+    unsetenv("FSR4_ANE_MODEL");
+
+    /* Also verify FSR4_ANE_MODE alias precedence */
+    unsetenv("FSR4_ANE_MODE");
+    unsetenv("AURORA_FSR4_ANE_MODE");
+    bool has_ov = true;
+    CHECK(vk_hybrid_parse_mode_env(&has_ov) == FSR4_MODE_AUTO && !has_ov);
+    setenv("FSR4_ANE_MODE", "gpu", 1);
+    CHECK(vk_hybrid_parse_mode_env(&has_ov) == FSR4_MODE_PURE_GPU && has_ov);
+    unsetenv("FSR4_ANE_MODE");
 
     /* 2. Cache key separation (fsr4_lite_* vs fsr4_*) and clean fallback to full 4.1.0 */
     const char *tmp_base = getenv("TMPDIR");
@@ -8731,6 +8750,8 @@ static void test_int8_lite_runtime_wiring_and_fallback(void) {
     pfn_dd(dev, NULL);
     pfn_di(inst, NULL);
 
+    unsetenv("FSR4_ANE_MODEL");
+    unsetenv("FSR4_ANE_MODE");
     unsetenv("AURORA_FSR4_ANE_MODEL");
     unsetenv("AURORA_FSR4_ANE_CACHE_DIR");
     unsetenv("AURORA_FSR4_DLL");
@@ -8953,6 +8974,8 @@ static void test_lite_stem_buffer_persistence_and_null_dispatch_guards(void) {
     }
     CHECK(saw_stem_destroyed);
 
+    unsetenv("FSR4_ANE_MODEL");
+    unsetenv("FSR4_ANE_MODE");
     unsetenv("AURORA_FSR4_ANE_MODEL");
     unsetenv("AURORA_FSR4_ANE_CACHE_DIR");
     unlink(lite_p1);

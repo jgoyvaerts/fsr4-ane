@@ -311,7 +311,10 @@ fsr4_hybrid_mode_t vk_hybrid_parse_mode_env(bool *out_has_override) {
     if (out_has_override) {
         *out_has_override = false;
     }
-    const char *env = getenv("AURORA_FSR4_ANE_MODE");
+    const char *env = getenv("FSR4_ANE_MODE");
+    if (!env || env[0] == '\0') {
+        env = getenv("AURORA_FSR4_ANE_MODE");
+    }
     if (!env || env[0] == '\0') {
         return FSR4_MODE_AUTO;
     }
@@ -341,7 +344,10 @@ fsr4_hybrid_mode_t vk_hybrid_parse_mode_env(bool *out_has_override) {
 }
 
 bool vk_hybrid_wants_lite_model(void) {
-    const char *env = getenv("AURORA_FSR4_ANE_MODEL");
+    const char *env = getenv("FSR4_ANE_MODEL");
+    if (!env || env[0] == '\0') {
+        env = getenv("AURORA_FSR4_ANE_MODEL");
+    }
     if (!env || env[0] == '\0') {
         return false;
     }

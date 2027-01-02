@@ -340,10 +340,12 @@ const char *vk_hybrid_route_name(VkHybridExecRoute route);
 /* Estimate Apple Silicon GPU core count from VkPhysicalDeviceProperties.deviceName */
 uint32_t vk_hybrid_estimate_gpu_cores(const char *device_name);
 
-/* Parse AURORA_FSR4_ANE_MODE=auto|pure|scale1|tile|gpu override */
+/* Parse FSR4_ANE_MODE / AURORA_FSR4_ANE_MODE=auto|pure|scale1|tile|gpu override */
 fsr4_hybrid_mode_t vk_hybrid_parse_mode_env(bool *out_has_override);
 
-/* Returns true strictly when AURORA_FSR4_ANE_MODEL=lite (or int8_lite); default false (full 4.1.0). */
+/* Returns true strictly when FSR4_ANE_MODEL (or AURORA_FSR4_ANE_MODEL) is
+ * lite / int8_lite; default false (full 4.1.0). Prefer FSR4_ANE_MODEL so
+ * Borealis pipelineCacheUUID (which hashes AURORA_*) stays warm. */
 bool vk_hybrid_wants_lite_model(void);
 
 /* Resolve .fsr4w (or extracted graph/ dir) path from env or cache dir */
